@@ -6,6 +6,7 @@ export type TerminalEvent =
   | { type: "data"; bytes: string }
   | { type: "stderr"; bytes: string }
   | { type: "stdout"; bytes: string }
+  | { type: "x11Warning"; message: string }
   | { type: "closed"; error?: string }
   | { type: "exit"; code: number };
 

@@ -61,6 +61,7 @@ fn params(ctx: &RealCtx, pool: Vec<TrustedDevice>, password: &str) -> ConnectPar
         username: ctx.username.clone(),
         auth: AuthKind::Password(password.to_string()),
         pool,
+        x11: None,
     }
 }
 
@@ -165,7 +166,7 @@ async fn real_02_exec_channels() {
         let events = events.clone();
         Arc::new(move |v| events.lock().unwrap().push(v))
     };
-    let code = terminal::run_exec(&sessions, sid, "", "echo glance-real-ok", sink).await.unwrap();
+    let code = terminal::run_exec(&sessions, sid, "", "echo glance-real-ok", sink, None).await.unwrap();
     assert_eq!(code, 0, "echo 退出码应为 0");
     let out = decode_events(&events, Some("stdout"));
     assert!(out.contains("glance-real-ok"), "stdout 应包含输出: {out}");
@@ -176,7 +177,7 @@ async fn real_02_exec_channels() {
         let events = events.clone();
         Arc::new(move |v| events.lock().unwrap().push(v))
     };
-    let code = terminal::run_exec(&sessions, sid, "/tmp", "pwd", sink).await.unwrap();
+    let code = terminal::run_exec(&sessions, sid, "/tmp", "pwd", sink, None).await.unwrap();
     assert_eq!(code, 0);
     let out = decode_events(&events, Some("stdout"));
     assert!(out.contains("/tmp"), "cwd 切换应生效: {out}");
@@ -187,7 +188,7 @@ async fn real_02_exec_channels() {
         let events = events.clone();
         Arc::new(move |v| events.lock().unwrap().push(v))
     };
-    let code = terminal::run_exec(&sessions, sid, "", "echo to-stderr >&2; echo to-stdout", sink)
+    let code = terminal::run_exec(&sessions, sid, "", "echo to-stderr >&2; echo to-stdout", sink, None)
         .await
         .unwrap();
     assert_eq!(code, 0);
@@ -202,7 +203,7 @@ async fn real_02_exec_channels() {
         let events = events.clone();
         Arc::new(move |v| events.lock().unwrap().push(v))
     };
-    let code = terminal::run_exec(&sessions, sid, "", "exit 7", sink).await.unwrap();
+    let code = terminal::run_exec(&sessions, sid, "", "exit 7", sink, None).await.unwrap();
     assert_eq!(code, 7, "exit 7 应原样传递");
 }
 
@@ -270,7 +271,7 @@ async fn real_04_pty_shell() {
         let events = events.clone();
         Arc::new(move |v| events.lock().unwrap().push(v))
     };
-    let info = terminal::open_pty(registry.clone(), &sessions, sid, 100, 30, sink).await.unwrap();
+    let info = terminal::open_pty(registry.clone(), &sessions, sid, 100, 30, sink, None).await.unwrap();
 
     // 真实 shell 会输出 motd/prompt 等，任何数据到达即视为 PTY 建立
     let mut got_data = false;

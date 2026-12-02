@@ -1,6 +1,7 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { appApi } from "../../services/files";
 import { updaterApi } from "../../services/updater";
+import { x11Api, type X11StatusDto } from "../../services/x11";
 import { calcPercent, formatBytes, formatSpeed } from "../../lib/format";
 import { IS_MAC } from "../../lib/platform";
 import {
@@ -60,7 +61,7 @@ function ToggleSwitch({
 export function SettingsTabView() {
   const section = tabsStore((s) => s.settingsSection);
   const setSection = tabsStore((s) => s.setSettingsSection);
-  const [appInfo, setAppInfo] = useState({ name: "Glance IDE", version: "0.1.9" });
+  const [appInfo, setAppInfo] = useState({ name: "Glance IDE", version: "0.1.10" });
   const [actionMsg, setActionMsg] = useState<string | null>(null);
 
   const fontSize = settingsStore((s) => s.fontSize);
@@ -69,10 +70,16 @@ export function SettingsTabView() {
   const showEditorDiagnostics = settingsStore((s) => s.showEditorDiagnostics);
   const keepOnlyModifiedTabs = settingsStore((s) => s.keepOnlyModifiedTabs);
   const autoOpenTerminalOnSsh = settingsStore((s) => s.autoOpenTerminalOnSsh);
+  const x11ForwardingEnabled = settingsStore((s) => s.x11ForwardingEnabled);
+  const x11DisplayAddress = settingsStore((s) => s.x11DisplayAddress);
   const autoCheckUpdate = settingsStore((s) => s.autoCheckUpdate);
   const autoDownloadUpdate = settingsStore((s) => s.autoDownloadUpdate);
   const updateSettings = settingsStore((s) => s.updateSettings);
   const resetAppearance = settingsStore((s) => s.resetAppearance);
+
+  const [x11DraftAddress, setX11DraftAddress] = useState(x11DisplayAddress);
+  const [x11Status, setX11Status] = useState<X11StatusDto | null>(null);
+  const [checkingX11, setCheckingX11] = useState(false);
 
   const checking = updaterStore((s) => s.checking);
   const downloading = updaterStore((s) => s.downloading);
@@ -89,6 +96,66 @@ export function SettingsTabView() {
       .then((i) => setAppInfo({ name: i.name, version: i.version }))
       .catch(() => {});
   }, []);
+
+  useEffect(() => {
+    setX11DraftAddress(x11DisplayAddress);
+  }, [x11DisplayAddress]);
+
+  const refreshX11Status = useCallback(async () => {
+    setCheckingX11(true);
+    try {
+      const status = await x11Api.getStatus();
+      setX11Status(status);
+    } catch {
+      setX11Status(null);
+    } finally {
+      setCheckingX11(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (section !== "ssh") return;
+    let cancelled = false;
+    setCheckingX11(true);
+    void x11Api
+      .getStatus()
+      .then((status) => {
+        if (!cancelled) setX11Status(status);
+      })
+      .catch(() => {
+        if (!cancelled) setX11Status(null);
+      })
+      .finally(() => {
+        if (!cancelled) setCheckingX11(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [section, x11ForwardingEnabled, x11DisplayAddress]);
+
+  const handleToggleX11 = async (next: boolean) => {
+    updateSettings({ x11ForwardingEnabled: next });
+    try {
+      await x11Api.setConfig(next, x11DisplayAddress);
+    } catch {
+      /* ignore */
+    }
+    await refreshX11Status();
+  };
+
+  const commitX11Address = async () => {
+    const trimmed = x11DraftAddress.trim();
+    if (trimmed !== x11DraftAddress) {
+      setX11DraftAddress(trimmed);
+    }
+    updateSettings({ x11DisplayAddress: trimmed });
+    try {
+      await x11Api.setConfig(x11ForwardingEnabled, trimmed);
+    } catch {
+      /* ignore */
+    }
+    await refreshX11Status();
+  };
 
   const handleOpenInstaller = async (revealOnly: boolean) => {
     if (!downloadResult?.savedPath) return;
@@ -433,6 +500,77 @@ export function SettingsTabView() {
                     label="SSH 连接成功自动打开终端"
                   />
                 </div>
+
+                <div className="flex items-center justify-between gap-4 px-3.5 py-3">
+                  <span className="min-w-0 text-xs font-medium text-zinc-100">
+                    X11 图形转发
+                  </span>
+                  <ToggleSwitch
+                    checked={x11ForwardingEnabled}
+                    onChange={(v) => void handleToggleX11(v)}
+                    label="X11 图形转发"
+                  />
+                </div>
+
+                <div className="flex items-center justify-between gap-4 px-3.5 py-3">
+                  <label
+                    htmlFor="x11-display-address"
+                    className="shrink-0 text-xs font-medium text-zinc-100"
+                  >
+                    本地 X Server 地址
+                  </label>
+                  <input
+                    id="x11-display-address"
+                    type="text"
+                    value={x11DraftAddress}
+                    onChange={(e) => setX11DraftAddress(e.target.value)}
+                    onBlur={() => void commitX11Address()}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.currentTarget.blur();
+                      }
+                    }}
+                    placeholder="自动（留空由内置或本机自动探测）"
+                    className="min-w-0 w-72 max-w-full rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1 font-mono text-xs text-zinc-200 placeholder:font-sans placeholder:text-zinc-500 focus:border-sky-500 focus:outline-none select-text"
+                  />
+                </div>
+
+                <div className="flex items-center justify-between gap-4 px-3.5 py-3">
+                  <span className="shrink-0 text-xs font-medium text-zinc-100">
+                    X11 服务状态
+                  </span>
+                  <div className="flex min-w-0 flex-1 items-center justify-end gap-2.5">
+                    <div className="flex min-w-0 items-center gap-2 text-xs text-zinc-300">
+                      <span
+                        className={`h-2 w-2 shrink-0 rounded-full ${
+                          !x11Status || x11Status.mode === "disabled"
+                            ? "bg-zinc-500"
+                            : x11Status.running
+                              ? "bg-emerald-400"
+                              : x11Status.mode === "managed_vcxsrv"
+                                ? "bg-sky-400"
+                                : "bg-amber-400"
+                        }`}
+                      />
+                      <span className="truncate">
+                        {x11Status ? x11Status.message : "未检测"}
+                      </span>
+                      {x11Status?.resolvedDisplay && (
+                        <span className="shrink-0 rounded border border-zinc-700 bg-zinc-950 px-1.5 py-0.5 font-mono text-[11px] text-sky-400 select-text">
+                          {x11Status.resolvedDisplay}
+                        </span>
+                      )}
+                    </div>
+                    <Button
+                      type="button"
+                      onClick={() => void refreshX11Status()}
+                      disabled={checkingX11}
+                      className="shrink-0 border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-xs text-zinc-200 hover:bg-zinc-700"
+                    >
+                      {checkingX11 ? "检测中…" : "检测"}
+                    </Button>
+                  </div>
+                </div>
               </section>
             </>
           )}
@@ -673,6 +811,7 @@ export function SettingsTabView() {
                   <li>显示代码语法报错：{showEditorDiagnostics ? "已开启" : "已关闭"}</li>
                   <li>打开新文件时替换未修改标签：{keepOnlyModifiedTabs ? "已开启" : "已关闭"}</li>
                   <li>SSH 连接成功自动打开终端：{autoOpenTerminalOnSsh ? "已开启" : "已关闭"}</li>
+                  <li>X11 图形转发：{x11ForwardingEnabled ? "已开启" : "已关闭"}</li>
                   <li>启动时自动检测更新：{autoCheckUpdate ? "已开启" : "已关闭"}</li>
                   <li>发现新版本自动下载更新包：{autoDownloadUpdate ? "已开启" : "已关闭"}</li>
                   <li>凭据存储：系统安全钥匙串（Windows Credential Manager / macOS Keychain）</li>

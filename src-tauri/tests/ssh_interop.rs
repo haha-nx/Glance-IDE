@@ -38,6 +38,7 @@ fn params(ctx: &TestCtx, pool: Vec<TrustedDevice>, password: &str) -> ConnectPar
         username: ctx.username.clone(),
         auth: AuthKind::Password(password.to_string()),
         pool,
+        x11: None,
     }
 }
 
@@ -199,7 +200,7 @@ async fn interop_exec_and_pty() {
     // 1. exec stdout + exit 0
     let events = Arc::new(std::sync::Mutex::new(Vec::new()));
     let sink: terminal::EventSink = Arc::new(collect(events.clone()));
-    let code = terminal::run_exec(&sessions, sid, "", "echo glance-exec-ok", sink).await.unwrap();
+    let code = terminal::run_exec(&sessions, sid, "", "echo glance-exec-ok", sink, None).await.unwrap();
     assert_eq!(code, 0);
     let out = decode_events(&events, Some("stdout"));
     assert!(out.contains("exec:echo glance-exec-ok"), "stdout 应包含回显: {out}");
@@ -207,7 +208,7 @@ async fn interop_exec_and_pty() {
     // 2. exec stderr 通道
     let events = Arc::new(std::sync::Mutex::new(Vec::new()));
     let sink: terminal::EventSink = Arc::new(collect(events.clone()));
-    let code = terminal::run_exec(&sessions, sid, "", "stderr:oops", sink).await.unwrap();
+    let code = terminal::run_exec(&sessions, sid, "", "stderr:oops", sink, None).await.unwrap();
     assert_eq!(code, 3);
     let stderr = decode_events(&events, Some("stderr"));
     assert!(stderr.contains("oops"), "stderr 应包含 oops: {stderr}");
@@ -215,14 +216,14 @@ async fn interop_exec_and_pty() {
     // 3. exec 退出码传递
     let events = Arc::new(std::sync::Mutex::new(Vec::new()));
     let sink: terminal::EventSink = Arc::new(collect(events.clone()));
-    let code = terminal::run_exec(&sessions, sid, "", "exit 7", sink).await.unwrap();
+    let code = terminal::run_exec(&sessions, sid, "", "exit 7", sink, None).await.unwrap();
     assert_eq!(code, 7);
 
     // 4. PTY shell：提示符出现 + 回显 + 关闭
     let registry = Arc::new(TerminalRegistry::default());
     let events = Arc::new(std::sync::Mutex::new(Vec::new()));
     let sink: terminal::EventSink = Arc::new(collect(events.clone()));
-    let info = terminal::open_pty(registry.clone(), &sessions, sid, 80, 24, sink).await.unwrap();
+    let info = terminal::open_pty(registry.clone(), &sessions, sid, 80, 24, sink, None).await.unwrap();
     // 等待提示符
     let mut saw_prompt = false;
     for _ in 0..30 {

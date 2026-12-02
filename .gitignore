@@ -17,3 +17,7 @@ Thumbs.db
 # Environment
 .env
 .env.*
+
+# Bundled VcXsrv runtime (downloaded by scripts/prepare-vcxsrv.ps1)
+src-tauri/resources/vcxsrv/*
+!src-tauri/resources/vcxsrv/.gitkeep

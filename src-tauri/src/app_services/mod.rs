@@ -14,3 +14,4 @@ pub mod ssh_sessions;
 pub mod terminal;
 pub mod transfer;
 pub mod wsl;
+pub mod x11;

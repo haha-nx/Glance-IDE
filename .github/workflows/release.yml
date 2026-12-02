@@ -136,10 +136,14 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Prepare bundled VcXsrv runtime
+        shell: pwsh
+        run: pwsh -File scripts/prepare-vcxsrv.ps1
+
       - name: Build Tauri Windows application
         run: |
           npm run build
-          npm run tauri build
+          npm run tauri build -- --config src-tauri/tauri.windows.conf.json
 
       - name: Collect Windows installers
         shell: pwsh

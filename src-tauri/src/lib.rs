@@ -35,6 +35,8 @@ pub struct AppState {
     pub lsp: Arc<app_services::lsp::LspRegistry>,
     /// 文件传输任务注册表
     pub transfers: Arc<app_services::transfer::TransferRegistry>,
+    /// SSH X11 图形转发管理与托管服务
+    pub x11: Arc<app_services::x11::X11Manager>,
     /// 等待用户确认的握手观测密钥（fingerprint → 观测记录），
     /// 在 approve_identity 时消费用于持久化公钥 blob
     pub pending_keys: StdMutex<PendingKeyMap>,
@@ -57,6 +59,7 @@ impl AppState {
             terminals: Default::default(),
             lsp: Default::default(),
             transfers: Default::default(),
+            x11: Default::default(),
             pending_keys: StdMutex::new(HashMap::new()),
             window_devices: StdMutex::new(HashMap::new()),
             session_windows: StdMutex::new(HashMap::new()),
@@ -91,6 +94,7 @@ fn resolve_menu_target_window(app: &tauri::AppHandle) -> Option<String> {
 pub async fn shutdown_runtime_sessions_async(state: &AppState) {
     state.pending_connects.cancel_all();
     state.transfers.cancel_all();
+    state.x11.shutdown();
     app_services::terminal::close_all(&state.terminals).await;
     app_services::lsp::close_all(&state.lsp);
     let entries = state.sessions.list();
@@ -115,6 +119,7 @@ pub async fn shutdown_runtime_sessions_async(state: &AppState) {
 pub fn shutdown_runtime_sessions(state: &AppState) {
     state.pending_connects.cancel_all();
     state.transfers.cancel_all();
+    state.x11.shutdown();
     let terminals = state.terminals.clone();
     let sessions = state.sessions.clone();
     app_services::lsp::close_all(&state.lsp);
@@ -153,11 +158,15 @@ pub fn run() {
                 .map_err(|e| std::io::Error::other(format!("数据库初始化失败: {e}")))?;
             log::info!("数据库已就绪: {}", data_dir.join("glance.db").display());
 
-            app.manage(AppState::new(
+            let app_state = AppState::new(
                 db,
                 Arc::new(filesystem::local::LocalFileSystem::new()),
                 Box::new(KeyringStore::default()),
-            ));
+            );
+            app_state
+                .x11
+                .set_paths(app.path().resource_dir().ok(), data_dir.join("x11"));
+            app.manage(app_state);
             app.manage(commands::discovery::DiscoveryState::default());
             app.manage(commands::updater::UpdaterDownloadState::default());
 
@@ -449,6 +458,9 @@ pub fn run() {
             commands::terminal::terminal_close,
             commands::terminal::terminal_device,
             commands::terminal::run_remote_task,
+            // X11 图形转发
+            commands::x11::x11_set_config,
+            commands::x11::x11_get_status,
             // Git 与工作树（Worktrees）
             commands::git::git_overview,
             commands::git::git_commit_files,

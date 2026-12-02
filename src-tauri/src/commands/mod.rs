@@ -11,6 +11,7 @@ pub mod transfer;
 pub mod updater;
 pub mod workspace;
 pub mod wsl;
+pub mod x11;
 
 /// 命令层错误（序列化为 { code, message }）
 #[derive(Debug, thiserror::Error)]

@@ -428,7 +428,8 @@ fn spawn_session_watchdog(
             if !entry.is_alive().await {
                 let prompt_window_label = {
                     let state = app.state::<AppState>();
-                    // 确保后端关联的 LSP 与 SSH 终端同步回收
+                    // 确保后端关联的 LSP、SSH 终端与 X11 路由同步回收
+                    state.x11.unregister_session(&session_id);
                     crate::app_services::lsp::close_by_session(&state.lsp, &session_id).await;
                     crate::app_services::terminal::close_by_session(&state.terminals, &session_id);
                     state.sessions.disconnect(&session_id).await;
@@ -489,6 +490,7 @@ pub async fn connect_profile(
         .ok_or_else(|| CmdError::validation("连接配置不存在"))?;
     let pool = connection_profiles::pool_for_profile(&state.db, pid)?;
 
+    let session_id = Uuid::new_v4();
     let auth = build_auth(&state, &row)?;
     let params = ConnectParams {
         host: row.host.clone(),
@@ -496,6 +498,7 @@ pub async fn connect_profile(
         username: row.username.clone(),
         auth,
         pool: pool.clone(),
+        x11: Some((session_id, state.x11.registry())),
     };
 
     let mut cancel_rx_guard = match attempt_id
@@ -542,8 +545,9 @@ pub async fn connect_profile(
             let endpoint = format!("{}:{}", row.host, row.port);
             // 替换语义（新握手成功后才清旧）：同配置旧会话（含僵尸）一并回收，
             // 避免「再次连接」只增不减、文件操作路由到死会话
-            state.sessions.disconnect_profile_sessions(&pid).await;
-            let session_id = Uuid::new_v4();
+            for old_id in state.sessions.disconnect_profile_sessions(&pid).await {
+                state.x11.unregister_session(&old_id);
+            }
             let window_label = window.label().to_string();
             state.sessions.insert(
                 session_id,
@@ -702,6 +706,7 @@ pub async fn disconnect_session(
 ) -> Result<bool, CmdError> {
     let sid = parse_uuid(&session_id, "session_id")?;
     state.session_windows.lock().unwrap().remove(&sid);
+    state.x11.unregister_session(&sid);
     // 先回收本会话关联的 LSP 与 SSH 终端通道
     crate::app_services::lsp::close_by_session(&state.lsp, &sid).await;
     crate::app_services::terminal::close_by_session(&state.terminals, &sid);

@@ -15,6 +15,7 @@ use tokio::sync::{mpsc, Notify};
 use uuid::Uuid;
 
 use crate::app_services::ssh_sessions::SessionManager;
+use crate::app_services::x11::X11Manager;
 
 /// 构造 POSIX 单引号安全字面量（防远端 Shell 注入）
 pub fn sh_quote(raw: &str) -> String {
@@ -113,6 +114,90 @@ fn send_data(output: &EventSink, kind: &str, bytes: &[u8]) {
     output(serde_json::json!({ "type": kind, "bytes": encode_payload(bytes) }));
 }
 
+fn emit_x11_warning(output: &EventSink, message: &str) {
+    output(serde_json::json!({ "type": "x11Warning", "message": message }));
+}
+
+async fn wait_channel_reply(
+    channel: &mut russh::Channel<russh::client::Msg>,
+    timeout: std::time::Duration,
+) -> Result<bool, String> {
+    let fut = async {
+        loop {
+            match channel.wait().await {
+                Some(ChannelMsg::Success) => return Ok(true),
+                Some(ChannelMsg::Failure) => return Ok(false),
+                Some(ChannelMsg::Close) | Some(ChannelMsg::Eof) | None => {
+                    return Err("SSH 通道在等待响应期间关闭".to_string());
+                }
+                Some(_) => {}
+            }
+        }
+    };
+    tokio::time::timeout(timeout, fut)
+        .await
+        .map_err(|_| "等待 SSH 通道响应超时".to_string())?
+}
+
+async fn prepare_x11_cookie(
+    x11: Option<&X11Manager>,
+    session_id: Uuid,
+    output: &EventSink,
+) -> Option<String> {
+    let mgr = x11?;
+    if !mgr.is_enabled() {
+        return None;
+    }
+    match mgr.prepare_for_session(session_id).await {
+        Ok(hex) => Some(hex),
+        Err(err) => {
+            log::warn!("X11 准备失败（session={session_id}），将降级继续: {err}");
+            emit_x11_warning(output, &err);
+            None
+        }
+    }
+}
+
+async fn try_request_x11_on_channel(
+    channel: &mut russh::Channel<russh::client::Msg>,
+    session_id: Uuid,
+    cookie_hex: &str,
+    output: &EventSink,
+    context_label: &str,
+) {
+    let req_res = channel
+        .request_x11(true, false, "MIT-MAGIC-COOKIE-1", cookie_hex, 0)
+        .await;
+    if let Err(e) = req_res {
+        log::warn!("发送 X11 转发请求失败（session={session_id}）: {e}");
+        emit_x11_warning(
+            output,
+            &format!("远端未开启 X11 转发，{context_label}将继续运行"),
+        );
+        return;
+    }
+
+    match wait_channel_reply(channel, std::time::Duration::from_secs(3)).await {
+        Ok(true) => {
+            log::debug!("X11 转发已在会话 {session_id} 的{context_label}通道激活");
+        }
+        Ok(false) => {
+            log::warn!("远端拒绝了 X11 转发请求（session={session_id}）");
+            emit_x11_warning(
+                output,
+                &format!("远端未开启 X11 转发，{context_label}将继续运行"),
+            );
+        }
+        Err(e) => {
+            log::warn!("等待 X11 转发响应异常（session={session_id}）: {e}");
+            emit_x11_warning(
+                output,
+                &format!("远端未响应 X11 转发请求，{context_label}将继续运行"),
+            );
+        }
+    }
+}
+
 /// 打开交互式 PTY 终端（远程 shell）。
 pub async fn open_pty(
     registry: Arc<TerminalRegistry>,
@@ -121,27 +206,47 @@ pub async fn open_pty(
     cols: u32,
     rows: u32,
     output: EventSink,
+    x11: Option<Arc<X11Manager>>,
 ) -> Result<TerminalInfo, String> {
     let entry = sessions
         .get(&session_id)
         .ok_or_else(|| "会话不存在".to_string())?;
     let device_identity_id = entry.device_identity_id;
 
-    let handle = entry.handle.lock().await;
-    let channel = handle
-        .channel_open_session()
-        .await
-        .map_err(|e| format!("打开会话通道失败: {e}"))?;
+    let x11_cookie = prepare_x11_cookie(x11.as_deref(), session_id, &output).await;
+
+    let mut channel = {
+        let handle = entry.handle.lock().await;
+        handle
+            .channel_open_session()
+            .await
+            .map_err(|e| format!("打开会话通道失败: {e}"))?
+    };
     channel
         .request_pty(true, "xterm-256color", cols, rows, 0, 0, &[])
         .await
         .map_err(|e| format!("请求 PTY 失败: {e}"))?;
+
+    if let Some(cookie_hex) = x11_cookie {
+        match wait_channel_reply(&mut channel, std::time::Duration::from_secs(3)).await {
+            Ok(true) => {
+                try_request_x11_on_channel(&mut channel, session_id, &cookie_hex, &output, "终端")
+                    .await;
+            }
+            Ok(false) => {
+                return Err("请求 PTY 失败: 远端拒绝 PTY 分配".into());
+            }
+            Err(e) => {
+                log::warn!("等待 PTY 响应超时或异常，跳过 X11 请求: {e}");
+            }
+        }
+    }
+
     channel
         .request_shell(true)
         .await
         .map_err(|e| format!("请求 shell 失败: {e}"))?;
     let (mut read_half, write_half) = channel.split();
-    drop(handle);
 
     let channel_id = Uuid::new_v4();
     let (tx, mut rx) = mpsc::channel::<TerminalCommand>(64);
@@ -622,6 +727,7 @@ pub async fn run_exec(
     cwd: &str,
     command: &str,
     output: EventSink,
+    x11: Option<Arc<X11Manager>>,
 ) -> Result<i32, String> {
     let entry = sessions
         .get(&session_id)
@@ -635,17 +741,23 @@ pub async fn run_exec(
     };
     let full_command = format!("{cd}{command}");
 
-    let handle = entry.handle.lock().await;
-    let channel = handle
-        .channel_open_session()
-        .await
-        .map_err(|e| format!("打开通道失败: {e}"))?;
+    let x11_cookie = prepare_x11_cookie(x11.as_deref(), session_id, &output).await;
+
+    let mut channel = {
+        let handle = entry.handle.lock().await;
+        handle
+            .channel_open_session()
+            .await
+            .map_err(|e| format!("打开通道失败: {e}"))?
+    };
+    if let Some(cookie_hex) = x11_cookie {
+        try_request_x11_on_channel(&mut channel, session_id, &cookie_hex, &output, "命令").await;
+    }
     channel
         .exec(false, full_command)
         .await
         .map_err(|e| format!("执行失败: {e}"))?;
     let (mut read_half, write_half) = channel.split();
-    drop(handle);
 
     let mut exit_code: Option<i32> = None;
     let mut saw_eof = false;

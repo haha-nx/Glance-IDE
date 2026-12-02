@@ -13,6 +13,7 @@ import { tabsStore } from "../../stores/tabs";
 import { contextMenuStore } from "../../stores/contextMenu";
 import { explorerStore } from "../../stores/explorer";
 import { settingsStore } from "../../stores/settings";
+import { showToast } from "../../stores/toast";
 import { parseProblems, resolveProblemPath, type Problem } from "../../lib/problems";
 import {
   clearPendingSshTerminal,
@@ -156,6 +157,8 @@ export function TerminalPanel({
             if (Date.now() < pendingSyncUntil) {
               scheduleExplorerSync(450);
             }
+          } else if (e.type === "x11Warning") {
+            showToast(e.message, "warning");
           } else if (e.type === "closed") {
             term.writeln("\r\n[终端进程已结束]");
             pendingSyncUntil = 0;
@@ -926,6 +929,8 @@ export function TerminalPanel({
           const text = new TextDecoder().decode(base64ToBytes(e.bytes));
           chunks.push(text);
           setTaskOutput((prev) => prev + text);
+        } else if (e.type === "x11Warning") {
+          showToast(e.message, "warning");
         } else if (e.type === "exit") {
           setLastExit({ code: e.code, ms: 0 });
         }

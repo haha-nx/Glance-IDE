@@ -17,6 +17,7 @@ use russh::client::{self, Handle};
 use russh::keys::{PrivateKeyWithHashAlg, PublicKeyBase64};
 use uuid::Uuid;
 
+use crate::app_services::x11::{bridge_x11_channel, X11ForwardRegistry};
 use super::device_pool::{match_fingerprint, TrustedDevice};
 use super::host_key_verifier::fingerprint_from_blob;
 
@@ -36,10 +37,11 @@ pub struct ObservedServerKey {
 
 type ObservedSlot = Arc<StdMutex<Option<ObservedServerKey>>>;
 
-/// SSH 客户端 Handler：唯一职责是记录观测到的服务器密钥并按设备池决策放行。
+/// SSH 客户端 Handler：记录观测到的服务器密钥、按设备池决策放行，并处理远端 X11 反向隧道。
 pub struct ClientHandler {
     trusted: Arc<HashSet<String>>,
     observed: ObservedSlot,
+    x11: Option<(Uuid, Arc<X11ForwardRegistry>)>,
 }
 
 impl client::Handler for ClientHandler {
@@ -62,6 +64,38 @@ impl client::Handler for ClientHandler {
         });
         Ok(self.trusted.contains(&fingerprint))
     }
+
+    async fn server_channel_open_x11(
+        &mut self,
+        channel: russh::Channel<client::Msg>,
+        originator_address: &str,
+        originator_port: u32,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        let route = self
+            .x11
+            .as_ref()
+            .and_then(|(sid, reg)| reg.lookup(sid));
+
+        let Some(route) = route else {
+            log::debug!(
+                "拒绝未启用或未注册的 X11 通道打开请求: {originator_address}:{originator_port}"
+            );
+            reply
+                .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        };
+
+        reply.accept().await;
+        tokio::spawn(async move {
+            if let Err(err) = bridge_x11_channel(channel, route).await {
+                log::debug!("X11 通道桥接结束: {err}");
+            }
+        });
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -77,6 +111,8 @@ pub struct ConnectParams {
     pub auth: AuthKind,
     /// 当前 Profile 的已授权设备池（已规范化的指纹）
     pub pool: Vec<TrustedDevice>,
+    /// X11 转发会话路由注册表（会话 ID + 注册表）
+    pub x11: Option<(Uuid, Arc<X11ForwardRegistry>)>,
 }
 
 pub enum ConnectStep {
@@ -109,7 +145,11 @@ pub async fn connect_and_auth(params: ConnectParams) -> ConnectStep {
     let pool_empty = params.pool.is_empty();
     let expected: Vec<String> = params.pool.iter().map(|d| d.fingerprint.clone()).collect();
 
-    let handler = ClientHandler { trusted, observed: observed.clone() };
+    let handler = ClientHandler {
+        trusted,
+        observed: observed.clone(),
+        x11: params.x11,
+    };
     let config = Arc::new(client::Config {
         keepalive_interval: Some(Duration::from_secs(30)),
         keepalive_max: 3,

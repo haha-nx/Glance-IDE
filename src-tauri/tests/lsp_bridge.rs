@@ -63,6 +63,7 @@ async fn connect_session(ctx: &Ctx) -> (SessionManager, Uuid) {
             username: ctx.username.clone(),
             auth: AuthKind::Password(ctx.password.clone()),
             pool,
+            x11: None,
         },
     )
     .await;

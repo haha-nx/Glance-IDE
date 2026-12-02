@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { workspaceApi } from "../services/workspace";
+import { x11Api } from "../services/x11";
 
 export type AppTheme = "dark" | "midnight" | "nord" | "light";
 export type SettingsSection = "appearance" | "editor" | "ssh" | "updates" | "about";
@@ -64,6 +65,10 @@ export interface AppSettings {
   keepOnlyModifiedTabs: boolean;
   /** SSH 连接成功后是否自动打开终端面板（默认开启） */
   autoOpenTerminalOnSsh: boolean;
+  /** 是否开启全局 SSH X11 图形转发（默认开启） */
+  x11ForwardingEnabled: boolean;
+  /** 全局本地 X Server 地址（留空表示自动托管/探测） */
+  x11DisplayAddress: string;
   /** 是否在启动时自动检测更新（默认关闭） */
   autoCheckUpdate: boolean;
   /** 检测到新版本时是否自动下载安装包（默认关闭） */
@@ -82,6 +87,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   showEditorDiagnostics: false,
   keepOnlyModifiedTabs: false,
   autoOpenTerminalOnSsh: true,
+  x11ForwardingEnabled: true,
+  x11DisplayAddress: "",
   autoCheckUpdate: false,
   autoDownloadUpdate: false,
   sidebarWidth: 288,
@@ -126,6 +133,13 @@ function normalizeSettings(raw: Partial<AppSettings> | null | undefined): AppSet
     autoOpenTerminalOnSsh: Boolean(
       raw?.autoOpenTerminalOnSsh ?? DEFAULT_SETTINGS.autoOpenTerminalOnSsh,
     ),
+    x11ForwardingEnabled: Boolean(
+      raw?.x11ForwardingEnabled ?? DEFAULT_SETTINGS.x11ForwardingEnabled,
+    ),
+    x11DisplayAddress:
+      typeof raw?.x11DisplayAddress === "string"
+        ? raw.x11DisplayAddress.trim()
+        : DEFAULT_SETTINGS.x11DisplayAddress,
     autoCheckUpdate: Boolean(raw?.autoCheckUpdate ?? DEFAULT_SETTINGS.autoCheckUpdate),
     autoDownloadUpdate: Boolean(raw?.autoDownloadUpdate ?? DEFAULT_SETTINGS.autoDownloadUpdate),
     sidebarWidth: clampSidebarWidth(raw?.sidebarWidth ?? DEFAULT_SETTINGS.sidebarWidth),
@@ -178,6 +192,12 @@ function persistSettings(settings: AppSettings, syncDb = true): void {
   }
 }
 
+function syncX11Config(settings: Pick<AppSettings, "x11ForwardingEnabled" | "x11DisplayAddress">): void {
+  void x11Api
+    .setConfig(settings.x11ForwardingEnabled, settings.x11DisplayAddress)
+    .catch(() => {});
+}
+
 interface SettingsState extends AppSettings {
   hydrated: boolean;
   updateSettings(patch: Partial<AppSettings>, persistDb?: boolean): void;
@@ -205,6 +225,8 @@ export const settingsStore = create<SettingsState>()((set, get) => ({
       showEditorDiagnostics: patch.showEditorDiagnostics ?? cur.showEditorDiagnostics,
       keepOnlyModifiedTabs: patch.keepOnlyModifiedTabs ?? cur.keepOnlyModifiedTabs,
       autoOpenTerminalOnSsh: patch.autoOpenTerminalOnSsh ?? cur.autoOpenTerminalOnSsh,
+      x11ForwardingEnabled: patch.x11ForwardingEnabled ?? cur.x11ForwardingEnabled,
+      x11DisplayAddress: patch.x11DisplayAddress ?? cur.x11DisplayAddress,
       autoCheckUpdate: patch.autoCheckUpdate ?? cur.autoCheckUpdate,
       autoDownloadUpdate: patch.autoDownloadUpdate ?? cur.autoDownloadUpdate,
       sidebarWidth: patch.sidebarWidth ?? cur.sidebarWidth,
@@ -212,6 +234,12 @@ export const settingsStore = create<SettingsState>()((set, get) => ({
     });
     applyDomSettings(next);
     set(next);
+    if (
+      patch.x11ForwardingEnabled !== undefined ||
+      patch.x11DisplayAddress !== undefined
+    ) {
+      syncX11Config(next);
+    }
     // 拖拽调节期间仅更新内存态与 DOM，松手提交后再持久化（避免高频触发多窗口 storage 事件）
     if (persistDb) {
       persistSettings(next, true);
@@ -246,6 +274,8 @@ export const settingsStore = create<SettingsState>()((set, get) => ({
         showEditorDiagnostics: s.showEditorDiagnostics,
         keepOnlyModifiedTabs: s.keepOnlyModifiedTabs,
         autoOpenTerminalOnSsh: s.autoOpenTerminalOnSsh,
+        x11ForwardingEnabled: s.x11ForwardingEnabled,
+        x11DisplayAddress: s.x11DisplayAddress,
         autoCheckUpdate: s.autoCheckUpdate,
         autoDownloadUpdate: s.autoDownloadUpdate,
         sidebarWidth: s.sidebarWidth,
@@ -272,6 +302,7 @@ export const settingsStore = create<SettingsState>()((set, get) => ({
         /* 数据库不可用时保留 localStorage */
       }
       applyDomSettings(resolved);
+      syncX11Config(resolved);
       set({ ...resolved, hydrated: true });
       return resolved;
     })();
@@ -294,12 +325,15 @@ if (typeof window !== "undefined") {
           showEditorDiagnostics: incoming.showEditorDiagnostics,
           keepOnlyModifiedTabs: incoming.keepOnlyModifiedTabs,
           autoOpenTerminalOnSsh: incoming.autoOpenTerminalOnSsh,
+          x11ForwardingEnabled: incoming.x11ForwardingEnabled,
+          x11DisplayAddress: incoming.x11DisplayAddress,
           autoCheckUpdate: incoming.autoCheckUpdate,
           autoDownloadUpdate: incoming.autoDownloadUpdate,
           sidebarWidth: cur.sidebarWidth,
           bottomPanelHeight: cur.bottomPanelHeight,
         };
         applyDomSettings(synced);
+        syncX11Config(synced);
         settingsStore.setState(synced);
       } catch {
         /* ignore */

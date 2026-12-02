@@ -30,9 +30,17 @@ pub async fn terminal_open(
 ) -> Result<TerminalInfo, CmdError> {
     let sid = parse_uuid(&session_id, "session_id")?;
     let registry = state.terminals.clone();
-    terminal::open_pty(registry, &state.sessions, sid, cols, rows, channel_sink(on_data))
-        .await
-        .map_err(CmdError::validation)
+    terminal::open_pty(
+        registry,
+        &state.sessions,
+        sid,
+        cols,
+        rows,
+        channel_sink(on_data),
+        Some(state.x11.clone()),
+    )
+    .await
+    .map_err(CmdError::validation)
 }
 
 #[tauri::command]
@@ -136,7 +144,15 @@ pub async fn run_task_impl(
     })?;
 
     let started = std::time::Instant::now();
-    let result = terminal::run_exec(&state.sessions, sid, &cwd, &command, on_output).await;
+    let result = terminal::run_exec(
+        &state.sessions,
+        sid,
+        &cwd,
+        &command,
+        on_output,
+        Some(state.x11.clone()),
+    )
+    .await;
 
     let exit_code = match result {
         Ok(code) => code,
