@@ -2,6 +2,14 @@
 
 > 每次发包前请在顶部新增对应 `## vX.Y.Z` 章节。GitHub Release CI 会自动提取对应版本正文并写入 Release 页面，客户端应用内检查更新也会展示该更新内容。
 
+## v0.1.11 (2026-12-21)
+
+### 优化与修复
+- **加强局域网 IP 搜索的真实网卡与网段过滤**：
+  - **Windows 原生内核级网卡识别**：改用 `GetAdaptersAddresses` 直接读取在线状态（`IfOperStatusUp`）、物理介质类型（Ethernet / IEEE 802.11 且非隧道）、网卡名称与硬件描述、MAC 地址（过滤空 MAC、全零及 VMware/Hyper-V/VirtualBox/Parallels/QEMU/Xen/Docker/OpenVPN TAP 虚拟 OUI）、点对点前缀（`/30`–`/32`）、有效默认网关与 `Ipv4Metric`，彻底避免 `sing-tun` / Clash / Mihomo / VPN / VMware / WSL 等虚拟网卡（即便跃点数为 `0`）抢占扫描网段；
+  - **macOS / Linux 同步加固**：补全 `utun*`、`awdl*`、`llw*`、`anpi*`、`ap*`、`bridge*`、`vmenet*`、`feth*`、`br-*`、`docker*`、`wg*`、`zt*` 等虚拟接口识别与无广播隧道过滤，结合系统默认路由表与物理网卡白名单核验 UDP 出站探测结果；
+  - **前端防虚拟回退**：移除无物理网卡时回退到虚拟网卡的逻辑，手动刷新本机网段时重置手动编辑状态并重新填入真实局域网网段，同时保留对直连有线/USB 静态网段（如树莓派/Jetson）的兜底支持。
+
 ## v0.1.10 (2026-12-02)
 
 ### 新增与体验优化

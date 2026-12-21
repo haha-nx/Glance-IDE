@@ -1,6 +1,6 @@
 [package]
 name = "glance-ide"
-version = "0.1.10"
+version = "0.1.11"
 description = "Glance IDE — 本地/远程一体化开发工作台"
 authors = ["Glance IDE"]
 edition = "2021"
@@ -46,6 +46,16 @@ opt-level = 1
 # Unix 本机终端需要真正的 PTY（macOS/Linux）；Windows 走管道 + CREATE_NO_WINDOW
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# Windows 网卡与物理默认网关探测（复用 if-addrs 已依赖的同版本 windows-sys）
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Memory",
+    "Win32_Networking_WinSock",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net"] }

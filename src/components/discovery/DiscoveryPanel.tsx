@@ -33,28 +33,40 @@ export function DiscoveryPanel() {
   const detectedCidrRef = useRef<string | null>(null);
   const editedRef = useRef(false);
 
-  // 自动检测本机实际正在使用的物理 LAN IP 并填入前三段（排查过滤代理、VPN、虚拟机网卡）
-  const loadLocalIp = async () => {
+  const mountedRef = useRef(true);
+
+  // 自动检测本机实际正在使用的物理 LAN IP 并填入前三段（严格排除代理、TUN、VPN 与虚拟机网卡）
+  const loadLocalIp = async (manual = false) => {
     try {
-      const def = await discoveryApi.defaultRoute();
-      const list = await discoveryApi.interfaces();
+      const [def, list] = await Promise.all([
+        discoveryApi.defaultRoute(),
+        discoveryApi.interfaces(),
+      ]);
+      if (!mountedRef.current) return;
 
-      // 1. 优先使用已过滤代理与虚拟网卡的物理默认路由 IP
-      let chosenIp: string | null = def;
+      const physicals = list.filter((i) => !i.isVirtual);
+      // 1. 优先使用物理默认路由 IP（同时核验未被标记为虚拟/代理网卡）
+      let chosenIp: string | null =
+        def && !list.some((i) => i.isVirtual && i.ipv4 === def) ? def : null;
 
-      // 2. 如果 defaultRoute 无法获取，优先选择非虚拟物理网卡
+      // 2. 备选：仅从真实物理网卡中选择，绝不回退到虚拟/代理网卡
       if (!chosenIp) {
-        const physical = list.find((i) => !i.isVirtual) || list[0];
-        chosenIp = physical?.ipv4 ?? null;
+        chosenIp = physicals[0]?.ipv4 ?? null;
       }
 
       if (chosenIp) {
         const parts = chosenIp.split(".");
         if (parts.length >= 3) {
+          if (manual) editedRef.current = false;
           setOctet1(parts[0]);
           setOctet2(parts[1]);
           setOctet3(parts[2]);
           detectedCidrRef.current = `${parts[0]}.${parts[1]}.${parts[2]}.0/24`;
+        }
+      } else {
+        detectedCidrRef.current = null;
+        if (manual) {
+          setStatus("未检测到可用的物理局域网网卡");
         }
       }
     } catch (err) {
@@ -65,13 +77,19 @@ export function DiscoveryPanel() {
   };
 
   useEffect(() => {
+    mountedRef.current = true;
     void loadLocalIp();
     void sshApi
       .listProfiles()
-      .then(setSavedProfiles)
-      .catch(() => setSavedProfiles([]));
+      .then((list) => {
+        if (mountedRef.current) setSavedProfiles(list);
+      })
+      .catch(() => {
+        if (mountedRef.current) setSavedProfiles([]);
+      });
 
     return () => {
+      mountedRef.current = false;
       // 只有本实例真正发起过扫描时才取消。
       // StrictMode 开发期会「挂载→清理→再挂载」，无条件取消会在用户首次点击
       // 开始扫描的瞬间把这次扫描取消掉（表现为第一次搜索永远没有结果）。
@@ -193,9 +211,10 @@ export function DiscoveryPanel() {
       <div className="flex h-9 shrink-0 items-center justify-between px-3 text-xs font-semibold uppercase tracking-wide text-zinc-400 border-b border-zinc-800">
         <span>IP 搜索与设备发现</span>
         <button
+          type="button"
           title="刷新本机网段"
-          onClick={() => void loadLocalIp()}
-          className="rounded p-0.5 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-300 transition-colors"
+          onClick={() => void loadLocalIp(true)}
+          className="flex h-6 w-6 items-center justify-center rounded text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 transition-colors"
         >
           <IconRefresh size={14} />
         </button>
