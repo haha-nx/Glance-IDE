@@ -2,6 +2,18 @@
 
 > 每次发包前请在顶部新增对应 `## vX.Y.Z` 章节。GitHub Release CI 会自动提取对应版本正文并写入 Release 页面，客户端应用内检查更新也会展示该更新内容。
 
+## v0.2.0 (2026-12-21)
+
+### 体验与性能全面优化
+- **X11 图形转发全链路提速，实现与 MobaXterm 同级无感响应**：
+  - **Windows 内置 X Server 后台预热与无感集成**：应用启动同步配置及发起 SSH 连接时自动在后台非阻塞预热托管 VcXsrv，消除首次打开终端或弹出 GUI 窗口的 1.7 秒冷启动等待；新增 `+bs`（Backing Store 窗口缓存减少远端重绘往返）、`-dpi auto`（高分屏清晰渲染）、`-notrayicon`（隐藏冗余托盘图标）、`-nolisten inet6 -nolisten hyperv` 与 25ms 高频就绪检测，并保留强制 `-auth` Cookie 鉴权与 `-noreset` 热态复用；
+  - **彻底消除 VcXsrv 启动终端黑框闪烁**：通过 GUI 子系统内置静默 `COMSPEC` 代理接管 VcXsrv 内部 `_popen` 调用 `xkbcomp` 时的 `cmd.exe` 子进程，并以 `CREATE_NO_WINDOW` 静默转发执行（兼容含空格安装路径与短路径），Debug 与 Release 启动全程零终端窗口弹出；
+  - **SSH 延迟压缩与高速零分片桥接**：开启 X11 转发时优先协商 OpenSSH 标准认证后延迟压缩 `zlib@openssh.com`（由 SIMD `zlib-rs` 加速），大幅压缩窗口像素、字形与 GLX 元数据流量；重构 `bridge_x11_channel` 直接基于 `Channel::split()` 整包直写 + 64 KiB 复用缓冲满包回传，并新增 `localhost` IPv4 优先直连消除 Windows IPv6 回退卡顿；
+  - **终端建连流水线与 macOS XQuartz 优化**：并发执行本地 X11 准备与 SSH 会话通道打开，按 RFC 4254 流水线连续下发 `pty-req` 与 `x11-req` 省去一次完整网络 RTT；macOS 设置页状态检测保持只读不误弹窗，建连时给予 3.5 秒超时以支持系统 `launchd` 按需无感拉起 XQuartz；修复多窗口重复同步相同 X11 配置时误清空活跃会话路由的问题。
+
+### 修复
+- **修复 Linux CI 编译问题**：补全 `discovery.rs` 中 Linux 默认路由表聚合逻辑的显式类型标注，修复 `ubuntu-latest` 下的 `E0282` 编译错误。
+
 ## v0.1.11 (2026-12-21)
 
 ### 优化与修复

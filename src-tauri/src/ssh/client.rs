@@ -8,6 +8,7 @@
 //!
 //! 该模块不含数据库与 UI 依赖，可独立用于互操作测试。
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -132,6 +133,21 @@ pub enum ConnectStep {
     NetworkError { message: String },
 }
 
+/// 构造 SSH 传输协商算法优先级：
+/// 当 X11 转发开启时优先协商认证后延迟压缩 `zlib@openssh.com`（OpenSSH 默认支持），
+/// 显著压缩 X11 原始像素、字形与 GLX 扩展往返流量；服务端若禁用压缩则自动回退 `none`。
+pub fn build_client_preferred(enable_compression: bool) -> russh::Preferred {
+    let mut preferred = russh::Preferred::DEFAULT;
+    if enable_compression {
+        preferred.compression = Cow::Borrowed(&[
+            russh::compression::ZLIB_LEGACY,
+            russh::compression::ZLIB,
+            russh::compression::NONE,
+        ]);
+    }
+    preferred
+}
+
 /// 完整连接编排：握手 → 指纹判定 → 用户认证。
 pub async fn connect_and_auth(params: ConnectParams) -> ConnectStep {
     let observed: ObservedSlot = Arc::new(StdMutex::new(None));
@@ -144,6 +160,10 @@ pub async fn connect_and_auth(params: ConnectParams) -> ConnectStep {
     );
     let pool_empty = params.pool.is_empty();
     let expected: Vec<String> = params.pool.iter().map(|d| d.fingerprint.clone()).collect();
+    let enable_compression = params
+        .x11
+        .as_ref()
+        .is_some_and(|(_, reg)| reg.is_enabled());
 
     let handler = ClientHandler {
         trusted,
@@ -153,10 +173,11 @@ pub async fn connect_and_auth(params: ConnectParams) -> ConnectStep {
     let config = Arc::new(client::Config {
         keepalive_interval: Some(Duration::from_secs(30)),
         keepalive_max: 3,
-        // 禁用 Nagle 避免 SFTP 小包/ACK 交互卡顿；扩大通道接收窗口与缓冲以提升局域网吞吐
+        // 禁用 Nagle 避免 SFTP/X11 小包交互卡顿；扩大通道接收窗口与缓冲，并在 X11 开启时优先协商延迟压缩
         nodelay: true,
         window_size: 8 * 1024 * 1024,
         channel_buffer_size: 256,
+        preferred: build_client_preferred(enable_compression),
         ..Default::default()
     });
 
@@ -240,5 +261,250 @@ async fn authenticate(
                 .map_err(|e| format!("认证过程出错: {e}"))
                 .map(|r| r.success())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app_services::x11::protocol::{pad4, MIT_MAGIC_COOKIE_1};
+    use crate::app_services::x11::server::{X11Endpoint, X11Target};
+    use russh::keys::ssh_key::private::{Ed25519Keypair, KeypairData};
+    use russh::keys::PrivateKey;
+    use russh::server::{self, Auth, Server as _};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn build_client_preferred_prioritizes_delayed_zlib_when_enabled() {
+        let compressed = build_client_preferred(true);
+        assert_eq!(compressed.compression[0], russh::compression::ZLIB_LEGACY);
+        assert_eq!(compressed.compression[1], russh::compression::ZLIB);
+        assert_eq!(compressed.compression[2], russh::compression::NONE);
+
+        let plain = build_client_preferred(false);
+        assert_eq!(plain.compression[0], russh::compression::NONE);
+    }
+
+    fn build_x11_setup_packet(cookie: &[u8; 16], trailing: &[u8]) -> Vec<u8> {
+        let mut pkt = Vec::new();
+        pkt.push(b'l');
+        pkt.push(0);
+        pkt.extend_from_slice(&11u16.to_le_bytes());
+        pkt.extend_from_slice(&0u16.to_le_bytes());
+        pkt.extend_from_slice(&(MIT_MAGIC_COOKIE_1.len() as u16).to_le_bytes());
+        pkt.extend_from_slice(&(cookie.len() as u16).to_le_bytes());
+        pkt.extend_from_slice(&[0, 0]);
+        pkt.extend_from_slice(MIT_MAGIC_COOKIE_1);
+        pkt.resize(pkt.len() + pad4(MIT_MAGIC_COOKIE_1.len()), 0);
+        pkt.extend_from_slice(cookie);
+        pkt.extend_from_slice(trailing);
+        pkt
+    }
+
+    #[derive(Clone)]
+    struct TestX11Server {
+        handle_tx: Arc<StdMutex<Option<tokio::sync::oneshot::Sender<server::Handle>>>>,
+    }
+
+    impl server::Server for TestX11Server {
+        type Handler = Self;
+
+        fn new_client(&mut self, _: Option<std::net::SocketAddr>) -> Self::Handler {
+            self.clone()
+        }
+    }
+
+    impl server::Handler for TestX11Server {
+        type Error = russh::Error;
+
+        async fn auth_password(
+            &mut self,
+            user: &str,
+            password: &str,
+        ) -> Result<Auth, Self::Error> {
+            if user == "dev" && password == "secret" {
+                Ok(Auth::Accept)
+            } else {
+                Ok(Auth::Reject {
+                    proceed_with_methods: None,
+                    partial_success: false,
+                })
+            }
+        }
+
+        async fn auth_succeeded(
+            &mut self,
+            session: &mut server::Session,
+        ) -> Result<(), Self::Error> {
+            if let Some(tx) = self.handle_tx.lock().unwrap().take() {
+                let _ = tx.send(session.handle());
+            }
+            Ok(())
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            _channel: russh::Channel<server::Msg>,
+            reply: server::ChannelOpenHandle,
+            _session: &mut server::Session,
+        ) -> Result<(), Self::Error> {
+            reply.accept().await;
+            Ok(())
+        }
+    }
+
+    /// 端到端验证：启用 `zlib@openssh.com` 延迟压缩后，真实 `russh` 服务端发起的
+    /// `channel_open_x11` 经 `ClientHandler::server_channel_open_x11` + `bridge_x11_channel`
+    /// 正确重写 Cookie、完整透传 128 KiB 双向大载荷，并拦截伪造 Cookie。
+    #[tokio::test]
+    async fn end_to_end_compressed_x11_channel_bridge_and_bad_cookie_rejection() {
+        let host_key = PrivateKey::new(
+            KeypairData::Ed25519(Ed25519Keypair::from_seed(&[0x42u8; 32])),
+            "",
+        )
+        .unwrap();
+        let fingerprint = fingerprint_from_blob(&host_key.public_key().public_key_bytes()).unwrap();
+
+        let ssh_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let ssh_port = ssh_listener.local_addr().unwrap().port();
+        drop(ssh_listener);
+
+        let (handle_tx, handle_rx) = tokio::sync::oneshot::channel();
+        let mut srv = TestX11Server {
+            handle_tx: Arc::new(StdMutex::new(Some(handle_tx))),
+        };
+        let srv_cfg = Arc::new(server::Config {
+            keys: vec![host_key],
+            preferred: build_client_preferred(true),
+            ..Default::default()
+        });
+        let srv_task = tokio::spawn(async move {
+            let _ = srv.run_on_address(srv_cfg, ("127.0.0.1", ssh_port)).await;
+        });
+
+        // 等待测试 SSH 服务端就绪
+        for _ in 0..50 {
+            if tokio::net::TcpStream::connect(("127.0.0.1", ssh_port))
+                .await
+                .is_ok()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // 启动本地模拟 X Server
+        let x11_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let x11_port = x11_listener.local_addr().unwrap().port();
+        let real_cookie = [0x88u8; 16];
+        let payload_len = 128 * 1024;
+        // 模拟高度可压缩的 X11 窗口像素载荷
+        let remote_body: Vec<u8> = (0..payload_len).map(|i| ((i / 64) % 251) as u8).collect();
+        let local_reply: Vec<u8> = (0..payload_len).map(|i| ((i / 32 + 7) % 251) as u8).collect();
+
+        let expected_body = remote_body.clone();
+        let reply_bytes = local_reply.clone();
+        let x11_srv_task = tokio::spawn(async move {
+            let (mut sock, _) = x11_listener.accept().await.unwrap();
+            let mut setup = vec![0u8; 48];
+            sock.read_exact(&mut setup).await.unwrap();
+            assert_eq!(&setup[32..48], &real_cookie);
+
+            let (mut r, mut w) = sock.into_split();
+            let w_task = tokio::spawn(async move {
+                w.write_all(&reply_bytes).await.unwrap();
+                w.shutdown().await.unwrap();
+            });
+            let mut got = vec![0u8; expected_body.len()];
+            r.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, expected_body);
+            w_task.await.unwrap();
+            x11_listener
+        });
+
+        let session_id = Uuid::new_v4();
+        let registry = Arc::new(X11ForwardRegistry::new(true));
+        let spoofed_cookie = registry.register_or_update(
+            session_id,
+            X11Target {
+                endpoint: X11Endpoint::Tcp {
+                    host: "127.0.0.1".into(),
+                    port: x11_port,
+                },
+                real_cookie: Some(real_cookie),
+                display_label: format!("127.0.0.1:{x11_port}"),
+            },
+        );
+
+        let step = connect_and_auth(ConnectParams {
+            host: "127.0.0.1".into(),
+            port: ssh_port,
+            username: "dev".into(),
+            auth: AuthKind::Password("secret".into()),
+            pool: vec![TrustedDevice {
+                device_identity_id: Uuid::new_v4(),
+                fingerprint,
+                display_name: "x11-test".into(),
+            }],
+            x11: Some((session_id, registry.clone())),
+        })
+        .await;
+
+        let ConnectStep::Connected { handle: client_handle, .. } = step else {
+            panic!("预期连接并认证成功");
+        };
+
+        let server_handle = tokio::time::timeout(Duration::from_secs(3), handle_rx)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // 模拟真实流程：客户端先打开会话通道（同时激活服务端 zlib@openssh.com 延迟压缩），再由服务端反向发起 X11 通道
+        let _session_ch = client_handle.channel_open_session().await.unwrap();
+
+        // 1. 合法伪造 Cookie：双向透传 128 KiB 压缩通道流量
+        let x11_ch = server_handle
+            .channel_open_x11("127.0.0.1", 54321)
+            .await
+            .unwrap();
+        let (mut ch_rx, ch_tx) = x11_ch.split();
+        let first_pkt = build_x11_setup_packet(&spoofed_cookie, &remote_body[..2048]);
+        let rest_body = remote_body[2048..].to_vec();
+        let send_task = tokio::spawn(async move {
+            ch_tx.data_bytes(first_pkt).await.unwrap();
+            ch_tx.data_bytes(rest_body).await.unwrap();
+            ch_tx.eof().await.unwrap();
+        });
+
+        let mut received_reply = Vec::with_capacity(local_reply.len());
+        while let Some(msg) = ch_rx.wait().await {
+            match msg {
+                russh::ChannelMsg::Data { data } => received_reply.extend_from_slice(&data),
+                russh::ChannelMsg::Eof | russh::ChannelMsg::Close => break,
+                _ => {}
+            }
+        }
+        send_task.await.unwrap();
+        assert_eq!(received_reply, local_reply);
+
+        let x11_listener = x11_srv_task.await.unwrap();
+
+        // 2. 错误 Cookie：服务端收到关闭/EOF，且本地模拟 X Server 绝不被连接
+        let bad_ch = server_handle
+            .channel_open_x11("127.0.0.1", 54322)
+            .await
+            .unwrap();
+        let bad_pkt = build_x11_setup_packet(&[0x99u8; 16], b"");
+        let _ = bad_ch.data_bytes(bad_pkt).await;
+        let _ = bad_ch.eof().await;
+
+        let unexpected =
+            tokio::time::timeout(Duration::from_millis(120), x11_listener.accept()).await;
+        assert!(unexpected.is_err(), "伪造 Cookie 不应触发本地 X Server 连接");
+
+        let _ = client_handle
+            .disconnect(russh::Disconnect::ByApplication, "done", "en")
+            .await;
+        srv_task.abort();
     }
 }

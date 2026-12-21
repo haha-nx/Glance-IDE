@@ -14,11 +14,13 @@ use std::time::Duration;
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
 
 use self::server::{X11Endpoint, X11Target};
+
+const X11_COPY_BUF_SIZE: usize = 64 * 1024;
 
 static COOKIE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -197,24 +199,58 @@ impl X11Manager {
 
     pub fn set_config(&self, enabled: bool, display_address: String) {
         let next_addr = display_address.trim().to_string();
-        let (addr_changed, was_enabled) = {
+        let (addr_changed, enabled_changed) = {
             let mut guard = self.config.lock().unwrap();
-            let changed = guard.display_address != next_addr;
-            let prev_enabled = guard.enabled;
+            let addr_changed = guard.display_address != next_addr;
+            let enabled_changed = guard.enabled != enabled;
             guard.enabled = enabled;
             guard.display_address = next_addr.clone();
-            (changed, prev_enabled)
+            (addr_changed, enabled_changed)
         };
 
-        self.registry.set_enabled(enabled);
-
-        if !enabled || !next_addr.is_empty() || addr_changed || !was_enabled {
-            self.generation.fetch_add(1, Ordering::AcqRel);
-            self.registry.clear_all();
+        // 幂等配置下发（例如多窗口启动同步）不重置活跃会话路由或重启托管进程
+        if !enabled_changed && !addr_changed {
+            return;
         }
+
+        self.registry.set_enabled(enabled);
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.registry.clear_all();
 
         if !enabled || !next_addr.is_empty() {
             self.stop_managed_server();
+        }
+    }
+
+    /// 后台非阻塞预热托管 X Server（Windows 自动模式），消除首次打开终端/GUI 窗口的冷启动卡顿。
+    pub fn prewarm(self: &Arc<Self>) {
+        #[cfg(windows)]
+        {
+            let should_prewarm = {
+                let cfg = self.config.lock().unwrap();
+                cfg.enabled && cfg.display_address.is_empty()
+            };
+            if !should_prewarm {
+                return;
+            }
+            {
+                let mut managed_guard = self.managed.lock().unwrap();
+                if let Some(srv) = managed_guard.as_mut() {
+                    if srv.is_running() {
+                        return;
+                    }
+                }
+            }
+            let resource_dir = self.resource_dir.lock().unwrap().clone();
+            if server::find_vcxsrv_binary(resource_dir.as_deref()).is_none() {
+                return;
+            }
+            let mgr = Arc::clone(self);
+            tokio::spawn(async move {
+                if let Err(err) = mgr.prepare_auto_target().await {
+                    log::debug!("后台预热托管 VcXsrv 跳过或失败: {err}");
+                }
+            });
         }
     }
 
@@ -260,6 +296,23 @@ impl X11Manager {
     async fn prepare_auto_target(&self) -> Result<X11Target, String> {
         #[cfg(windows)]
         {
+            // 快速路径：若托管 VcXsrv 已在运行，直接复用而无需争抢异步启动锁
+            let auto_enabled = {
+                let cfg = self.config.lock().unwrap();
+                if !cfg.enabled {
+                    return Err("X11 图形转发已关闭".into());
+                }
+                cfg.display_address.is_empty()
+            };
+            if auto_enabled {
+                let mut managed_guard = self.managed.lock().unwrap();
+                if let Some(srv) = managed_guard.as_mut() {
+                    if srv.is_running() {
+                        return Ok(srv.target());
+                    }
+                }
+            }
+
             let _start_guard = self.start_lock.lock().await;
             let cfg = self.config.lock().unwrap().clone();
             if !cfg.enabled {
@@ -296,7 +349,10 @@ impl X11Manager {
             {
                 let real_cookie = generate_random_cookie();
                 let mut srv =
-                    server::spawn_managed_vcxsrv(&exe_path, &temp_dir, real_cookie).await?;
+                    server::spawn_managed_vcxsrv(&exe_path, &temp_dir, real_cookie, || {
+                        self.generation.load(Ordering::Acquire) != gen_before || !self.is_enabled()
+                    })
+                    .await?;
 
                 let still_valid = self.generation.load(Ordering::Acquire) == gen_before
                     && self.is_enabled()
@@ -409,10 +465,10 @@ impl X11Manager {
             if let Some((_exe, origin)) = server::find_vcxsrv_binary(resource_dir.as_deref()) {
                 let msg = match origin {
                     server::VcXsrvOrigin::Bundled => {
-                        "内置 VcXsrv 已就绪（打开 SSH 终端或远程任务时按需启动）"
+                        "内置 VcXsrv 已就绪（后台预热或连接时自动启动）"
                     }
                     server::VcXsrvOrigin::System => {
-                        "已检测到本机 VcXsrv（打开 SSH 终端或远程任务时按需启动）"
+                        "已检测到本机 VcXsrv（后台预热或连接时自动启动）"
                     }
                 };
                 return X11StatusDto {
@@ -452,15 +508,22 @@ impl X11Manager {
 
         #[cfg(unix)]
         {
-            match server::probe_unix_auto_target().await {
-                Ok(target) => X11StatusDto {
+            match server::probe_unix_status_readonly().await {
+                server::UnixAutoStatus::Running(target) => X11StatusDto {
                     enabled: true,
                     running: true,
                     mode: "external".to_string(),
                     resolved_display: Some(target.display_label),
                     message: "已检测到运行中的本机 X Server / XQuartz".to_string(),
                 },
-                Err(e) => X11StatusDto {
+                server::UnixAutoStatus::LaunchdReady(disp) => X11StatusDto {
+                    enabled: true,
+                    running: false,
+                    mode: "external".to_string(),
+                    resolved_display: Some(disp),
+                    message: "XQuartz 已就绪（连接时由系统按需启动）".to_string(),
+                },
+                server::UnixAutoStatus::Unavailable(e) => X11StatusDto {
                     enabled: true,
                     running: false,
                     mode: "unavailable".to_string(),
@@ -489,7 +552,7 @@ impl X11Manager {
     }
 }
 
-/// 校验远端 X11 Connection Setup Cookie、重写为本地真实 Cookie 后双向透传流量。
+/// 校验远端 X11 Connection Setup Cookie、重写为本地真实 Cookie 后双向透传流量（64 KiB 大缓冲）。
 pub async fn bridge_x11_streams<S>(mut remote: S, route: X11SessionRoute) -> Result<(), String>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -503,14 +566,9 @@ where
 
     match &route.target.endpoint {
         X11Endpoint::Tcp { host, port } => {
-            let mut local = tokio::time::timeout(
-                Duration::from_secs(5),
-                tokio::net::TcpStream::connect((host.as_str(), *port)),
-            )
-            .await
-            .map_err(|_| format!("连接本地 X Server ({host}:{port}) 超时"))?
-            .map_err(|e| format!("连接本地 X Server ({host}:{port}) 失败: {e}"))?;
-            let _ = local.set_nodelay(true);
+            let mut local = server::connect_tcp_fast(host, *port, Duration::from_secs(5))
+                .await
+                .map_err(|e| format!("连接本地 X Server 失败: {e}"))?;
             local
                 .write_all(&rewritten)
                 .await
@@ -519,9 +577,14 @@ where
                 .flush()
                 .await
                 .map_err(|e| format!("刷新本地 X11 握手包失败: {e}"))?;
-            tokio::io::copy_bidirectional(&mut remote, &mut local)
-                .await
-                .map_err(|e| format!("X11 双向转发结束异常: {e}"))?;
+            tokio::io::copy_bidirectional_with_sizes(
+                &mut remote,
+                &mut local,
+                X11_COPY_BUF_SIZE,
+                X11_COPY_BUF_SIZE,
+            )
+            .await
+            .map_err(|e| format!("X11 双向转发结束异常: {e}"))?;
             Ok(())
         }
         X11Endpoint::Unix(path) => {
@@ -542,9 +605,14 @@ where
                     .flush()
                     .await
                     .map_err(|e| format!("刷新本地 X11 握手包失败: {e}"))?;
-                tokio::io::copy_bidirectional(&mut remote, &mut local)
-                    .await
-                    .map_err(|e| format!("X11 双向转发结束异常: {e}"))?;
+                tokio::io::copy_bidirectional_with_sizes(
+                    &mut remote,
+                    &mut local,
+                    X11_COPY_BUF_SIZE,
+                    X11_COPY_BUF_SIZE,
+                )
+                .await
+                .map_err(|e| format!("X11 双向转发结束异常: {e}"))?;
                 Ok(())
             }
             #[cfg(not(unix))]
@@ -558,17 +626,166 @@ where
     }
 }
 
+/// 直接从 `russh::ChannelReadHalf` 读取完整的首个 X11 Connection Setup 包并校验/重写 Cookie，
+/// 完整保留同包内的尾部流水线字节，绝不丢字节、绝不在校验前触碰本地 X Server。
+async fn read_x11_setup_from_channel(
+    rx: &mut russh::ChannelReadHalf,
+    expected_spoofed_cookie: &[u8; 16],
+    real_cookie: Option<&[u8; 16]>,
+) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::with_capacity(128);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut total_len: Option<usize> = None;
+        loop {
+            match rx.wait().await {
+                Some(russh::ChannelMsg::Data { data }) => {
+                    buf.extend_from_slice(&data);
+                    if total_len.is_none() && buf.len() >= 12 {
+                        total_len = Some(protocol::parse_setup_total_len(&buf[..12])?);
+                    }
+                    if let Some(need) = total_len {
+                        if buf.len() >= need {
+                            return protocol::rewrite_x11_setup(
+                                &buf,
+                                expected_spoofed_cookie,
+                                real_cookie,
+                            );
+                        }
+                        if buf.len() > protocol::MAX_SETUP_LEN + X11_COPY_BUF_SIZE {
+                            return Err("X11 握手首包余量过大".into());
+                        }
+                    } else if buf.len() > protocol::MAX_SETUP_LEN {
+                        return Err("X11 握手报文过长".into());
+                    }
+                }
+                Some(russh::ChannelMsg::Eof) | Some(russh::ChannelMsg::Close) | None => {
+                    return Err("X11 握手连接提前关闭".into());
+                }
+                Some(_) => {}
+            }
+        }
+    })
+    .await
+    .map_err(|_| "读取 X11 握手超时 (5s)".to_string())?
+}
+
+async fn pump_channel_and_local<R, W>(
+    mut rx: russh::ChannelReadHalf,
+    tx: russh::ChannelWriteHalf<russh::client::Msg>,
+    mut local_read: R,
+    mut local_write: W,
+) -> Result<(), String>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let remote_to_local = async {
+        loop {
+            match rx.wait().await {
+                Some(russh::ChannelMsg::Data { data }) => {
+                    local_write
+                        .write_all(&data)
+                        .await
+                        .map_err(|e| format!("写入本地 X Server 失败: {e}"))?;
+                }
+                Some(russh::ChannelMsg::Eof) | Some(russh::ChannelMsg::Close) | None => {
+                    let _ = local_write.shutdown().await;
+                    return Ok(());
+                }
+                Some(_) => {}
+            }
+        }
+    };
+
+    let local_to_remote = async {
+        let mut buf = vec![0u8; X11_COPY_BUF_SIZE];
+        loop {
+            let n = local_read
+                .read(&mut buf)
+                .await
+                .map_err(|e| format!("读取本地 X Server 失败: {e}"))?;
+            if n == 0 {
+                let _ = tx.eof().await;
+                return Ok(());
+            }
+            tx.data_bytes(buf[..n].to_vec())
+                .await
+                .map_err(|e| format!("回传 X11 通道数据失败: {e}"))?;
+        }
+    };
+
+    let res = tokio::try_join!(remote_to_local, local_to_remote).map(|_| ());
+    let _ = tx.close().await;
+    res
+}
+
+/// 高速双向桥接 `russh` X11 通道与本地 X Server：
+/// - 直接操作 `Channel::split()`，绕过 `ChannelStream` 的 8 KiB 分片拷贝与逐包 `Box::pin` 堆分配；
+/// - 远端 `CHANNEL_DATA` 整块零切片直写本地套接字，本地读采用 64 KiB 复用缓冲满包回传。
 pub async fn bridge_x11_channel(
     channel: russh::Channel<russh::client::Msg>,
     route: X11SessionRoute,
 ) -> Result<(), String> {
-    bridge_x11_streams(channel.into_stream(), route).await
+    let (mut rx, tx) = channel.split();
+    let rewritten = read_x11_setup_from_channel(
+        &mut rx,
+        &route.spoofed_cookie,
+        route.target.real_cookie.as_ref(),
+    )
+    .await?;
+
+    match &route.target.endpoint {
+        X11Endpoint::Tcp { host, port } => {
+            let mut local = server::connect_tcp_fast(host, *port, Duration::from_secs(5))
+                .await
+                .map_err(|e| format!("连接本地 X Server 失败: {e}"))?;
+            local
+                .write_all(&rewritten)
+                .await
+                .map_err(|e| format!("写入本地 X11 握手包失败: {e}"))?;
+            local
+                .flush()
+                .await
+                .map_err(|e| format!("刷新本地 X11 握手包失败: {e}"))?;
+            let (local_read, local_write) = local.into_split();
+            pump_channel_and_local(rx, tx, local_read, local_write).await
+        }
+        X11Endpoint::Unix(path) => {
+            #[cfg(unix)]
+            {
+                let mut local = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    tokio::net::UnixStream::connect(path),
+                )
+                .await
+                .map_err(|_| format!("连接本地 Unix Socket ({}) 超时", path.display()))?
+                .map_err(|e| format!("连接本地 Unix Socket ({}) 失败: {e}", path.display()))?;
+                local
+                    .write_all(&rewritten)
+                    .await
+                    .map_err(|e| format!("写入本地 X11 握手包失败: {e}"))?;
+                local
+                    .flush()
+                    .await
+                    .map_err(|e| format!("刷新本地 X11 握手包失败: {e}"))?;
+                let (local_read, local_write) = local.into_split();
+                pump_channel_and_local(rx, tx, local_read, local_write).await
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = tx.close().await;
+                Err(format!(
+                    "当前系统不支持连接到 Unix Domain Socket: {}",
+                    path.display()
+                ))
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::AsyncReadExt;
 
     fn make_client_setup(cookie: &[u8; 16], trailing: &[u8]) -> Vec<u8> {
         let mut pkt = Vec::new();
@@ -704,5 +921,94 @@ mod tests {
         let accept_res =
             tokio::time::timeout(Duration::from_millis(80), listener.accept()).await;
         assert!(accept_res.is_err(), "伪造 Cookie 不应触发连接本地 X Server");
+    }
+
+    #[test]
+    fn set_config_is_idempotent_and_preserves_active_routes() {
+        let mgr = X11Manager::new();
+        let sid = Uuid::new_v4();
+        let target = X11Target {
+            endpoint: X11Endpoint::Tcp {
+                host: "127.0.0.1".into(),
+                port: 6000,
+            },
+            real_cookie: Some([0x42u8; 16]),
+            display_label: "127.0.0.1:6000".into(),
+        };
+
+        mgr.set_config(true, "127.0.0.1:6000".into());
+        mgr.registry().register_or_update(sid, target);
+        assert!(mgr.registry().lookup(&sid).is_some());
+
+        // 多窗口重复同步相同配置不应清空已注册会话路由
+        mgr.set_config(true, "  127.0.0.1:6000 ".into());
+        assert!(mgr.registry().lookup(&sid).is_some());
+
+        // 真正变更配置时才清空路由
+        mgr.set_config(true, "127.0.0.1:6001".into());
+        assert!(mgr.registry().lookup(&sid).is_none());
+    }
+
+    #[tokio::test]
+    async fn bridge_x11_streams_handles_large_bidirectional_payload() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let spoofed = [0x12u8; 16];
+        let real = [0x34u8; 16];
+        let payload_len = 160 * 1024;
+        let client_payload: Vec<u8> = (0..payload_len).map(|i| (i % 251) as u8).collect();
+        let server_payload: Vec<u8> = (0..payload_len).map(|i| ((i * 7) % 251) as u8).collect();
+
+        let expected_client = client_payload.clone();
+        let reply_server = server_payload.clone();
+        let server_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut setup_hdr = vec![0u8; 48];
+            sock.read_exact(&mut setup_hdr).await.unwrap();
+            assert_eq!(&setup_hdr[32..48], &real);
+
+            let (mut s_read, mut s_write) = sock.into_split();
+            let write_task = tokio::spawn(async move {
+                s_write.write_all(&reply_server).await.unwrap();
+                s_write.shutdown().await.unwrap();
+            });
+            let mut received = vec![0u8; expected_client.len()];
+            s_read.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, expected_client);
+            write_task.await.unwrap();
+        });
+
+        let (remote_peer, bridge_side) = tokio::io::duplex(256 * 1024);
+        let route = X11SessionRoute {
+            spoofed_cookie: spoofed,
+            target: X11Target {
+                endpoint: X11Endpoint::Tcp {
+                    host: "localhost".into(),
+                    port,
+                },
+                real_cookie: Some(real),
+                display_label: format!("localhost:{port}"),
+            },
+        };
+
+        let bridge_task = tokio::spawn(async move { bridge_x11_streams(bridge_side, route).await });
+
+        let pkt = make_client_setup(&spoofed, &client_payload[..1024]);
+        let rest = client_payload[1024..].to_vec();
+        let (mut peer_read, mut peer_write) = tokio::io::split(remote_peer);
+        let send_task = tokio::spawn(async move {
+            peer_write.write_all(&pkt).await.unwrap();
+            peer_write.write_all(&rest).await.unwrap();
+            peer_write.shutdown().await.unwrap();
+        });
+
+        let mut got = vec![0u8; server_payload.len()];
+        peer_read.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, server_payload);
+
+        send_task.await.unwrap();
+        bridge_task.await.unwrap().unwrap();
+        server_task.await.unwrap();
     }
 }

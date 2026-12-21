@@ -158,25 +158,12 @@ async fn prepare_x11_cookie(
     }
 }
 
-async fn try_request_x11_on_channel(
+async fn wait_x11_channel_reply(
     channel: &mut russh::Channel<russh::client::Msg>,
     session_id: Uuid,
-    cookie_hex: &str,
     output: &EventSink,
     context_label: &str,
 ) {
-    let req_res = channel
-        .request_x11(true, false, "MIT-MAGIC-COOKIE-1", cookie_hex, 0)
-        .await;
-    if let Err(e) = req_res {
-        log::warn!("发送 X11 转发请求失败（session={session_id}）: {e}");
-        emit_x11_warning(
-            output,
-            &format!("远端未开启 X11 转发，{context_label}将继续运行"),
-        );
-        return;
-    }
-
     match wait_channel_reply(channel, std::time::Duration::from_secs(3)).await {
         Ok(true) => {
             log::debug!("X11 转发已在会话 {session_id} 的{context_label}通道激活");
@@ -198,6 +185,28 @@ async fn try_request_x11_on_channel(
     }
 }
 
+async fn try_request_x11_on_channel(
+    channel: &mut russh::Channel<russh::client::Msg>,
+    session_id: Uuid,
+    cookie_hex: &str,
+    output: &EventSink,
+    context_label: &str,
+) {
+    let req_res = channel
+        .request_x11(true, false, "MIT-MAGIC-COOKIE-1", cookie_hex, 0)
+        .await;
+    if let Err(e) = req_res {
+        log::warn!("发送 X11 转发请求失败（session={session_id}）: {e}");
+        emit_x11_warning(
+            output,
+            &format!("远端未开启 X11 转发，{context_label}将继续运行"),
+        );
+        return;
+    }
+
+    wait_x11_channel_reply(channel, session_id, output, context_label).await;
+}
+
 /// 打开交互式 PTY 终端（远程 shell）。
 pub async fn open_pty(
     registry: Arc<TerminalRegistry>,
@@ -213,31 +222,44 @@ pub async fn open_pty(
         .ok_or_else(|| "会话不存在".to_string())?;
     let device_identity_id = entry.device_identity_id;
 
-    let x11_cookie = prepare_x11_cookie(x11.as_deref(), session_id, &output).await;
+    // 并发准备本地 X11 与打开 SSH 会话通道，重叠本地探测与首个网络 RTT
+    let (x11_cookie, channel_res) = tokio::join!(
+        prepare_x11_cookie(x11.as_deref(), session_id, &output),
+        async {
+            let handle = entry.handle.lock().await;
+            handle
+                .channel_open_session()
+                .await
+                .map_err(|e| format!("打开会话通道失败: {e}"))
+        }
+    );
+    let mut channel = channel_res?;
 
-    let mut channel = {
-        let handle = entry.handle.lock().await;
-        handle
-            .channel_open_session()
-            .await
-            .map_err(|e| format!("打开会话通道失败: {e}"))?
-    };
     channel
         .request_pty(true, "xterm-256color", cols, rows, 0, 0, &[])
         .await
         .map_err(|e| format!("请求 PTY 失败: {e}"))?;
 
     if let Some(cookie_hex) = x11_cookie {
+        // 按 RFC 4254 §5.4 流水线紧跟下发 x11-req，服务端严格按 FIFO 顺序返回两个响应，省去一次完整 RTT
+        let x11_sent = channel
+            .request_x11(true, false, "MIT-MAGIC-COOKIE-1", &cookie_hex, 0)
+            .await;
         match wait_channel_reply(&mut channel, std::time::Duration::from_secs(3)).await {
-            Ok(true) => {
-                try_request_x11_on_channel(&mut channel, session_id, &cookie_hex, &output, "终端")
-                    .await;
-            }
+            Ok(true) => match x11_sent {
+                Ok(()) => {
+                    wait_x11_channel_reply(&mut channel, session_id, &output, "终端").await;
+                }
+                Err(e) => {
+                    log::warn!("发送 X11 转发请求失败（session={session_id}）: {e}");
+                    emit_x11_warning(&output, "远端未开启 X11 转发，终端将继续运行");
+                }
+            },
             Ok(false) => {
                 return Err("请求 PTY 失败: 远端拒绝 PTY 分配".into());
             }
             Err(e) => {
-                log::warn!("等待 PTY 响应超时或异常，跳过 X11 请求: {e}");
+                log::warn!("等待 PTY 响应超时或异常，跳过 X11 请求校验: {e}");
             }
         }
     }
@@ -741,15 +763,17 @@ pub async fn run_exec(
     };
     let full_command = format!("{cd}{command}");
 
-    let x11_cookie = prepare_x11_cookie(x11.as_deref(), session_id, &output).await;
-
-    let mut channel = {
-        let handle = entry.handle.lock().await;
-        handle
-            .channel_open_session()
-            .await
-            .map_err(|e| format!("打开通道失败: {e}"))?
-    };
+    let (x11_cookie, channel_res) = tokio::join!(
+        prepare_x11_cookie(x11.as_deref(), session_id, &output),
+        async {
+            let handle = entry.handle.lock().await;
+            handle
+                .channel_open_session()
+                .await
+                .map_err(|e| format!("打开通道失败: {e}"))
+        }
+    );
+    let mut channel = channel_res?;
     if let Some(cookie_hex) = x11_cookie {
         try_request_x11_on_channel(&mut channel, session_id, &cookie_hex, &output, "命令").await;
     }

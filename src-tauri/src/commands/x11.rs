@@ -14,6 +14,7 @@ pub async fn x11_set_config(
     display_address: String,
 ) -> Result<(), CmdError> {
     state.x11.set_config(enabled, display_address);
+    state.x11.prewarm();
     Ok(())
 }
 

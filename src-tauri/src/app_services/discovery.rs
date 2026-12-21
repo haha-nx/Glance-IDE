@@ -476,7 +476,7 @@ fn collect_adapter_candidates() -> Vec<AdapterCandidate> {
 
 #[cfg(not(windows))]
 fn collect_unix_default_routes() -> std::collections::HashMap<String, u32> {
-    let mut map = std::collections::HashMap::new();
+    let mut map: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
 
     #[cfg(target_os = "macos")]
     {
@@ -501,7 +501,7 @@ fn collect_unix_default_routes() -> std::collections::HashMap<String, u32> {
         if let Ok(content) = std::fs::read_to_string("/proc/net/route") {
             for (iface, metric) in parse_linux_default_route_ifaces(&content) {
                 map.entry(iface)
-                    .and_modify(|m| *m = (*m).min(metric))
+                    .and_modify(|m: &mut u32| *m = (*m).min(metric))
                     .or_insert(metric);
             }
         }

@@ -1,6 +1,6 @@
 //! 本地 X Server 地址解析、跨平台探测与 Windows 托管 VcXsrv 生命周期管理。
 
-use std::net::TcpListener;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -165,14 +165,57 @@ pub fn parse_x11_address(raw: &str) -> Result<ParsedX11Address, String> {
     parse_x11_address_for_platform(raw, cfg!(unix), |p| p.exists())
 }
 
+/// 为 TCP X11 目标解析直连地址列表：
+/// - 纯 IP 直接返回，绕过 DNS 解析与线程池开销；
+/// - `localhost` 优先 `127.0.0.1` 再回退 `[::1]`，消除 Windows 下优先尝试 IPv6 导致的 200ms–1s 连接卡顿。
+pub fn resolve_tcp_fast_addrs(host: &str, port: u16) -> Option<Vec<SocketAddr>> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Some(vec![SocketAddr::new(ip, port)]);
+    }
+    if host.eq_ignore_ascii_case("localhost") {
+        return Some(vec![
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port),
+        ]);
+    }
+    None
+}
+
+/// 低延迟建立本地 X11 TCP 连接并立即禁用 Nagle 算法。
+pub async fn connect_tcp_fast(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> Result<tokio::net::TcpStream, String> {
+    let connect_fut = async {
+        if let Some(addrs) = resolve_tcp_fast_addrs(host, port) {
+            let mut last_err = None;
+            for addr in addrs {
+                match tokio::net::TcpStream::connect(addr).await {
+                    Ok(stream) => return Ok(stream),
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            return Err(last_err.unwrap_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::AddrNotAvailable, "无可用本地地址")
+            }));
+        }
+        tokio::net::TcpStream::connect((host, port)).await
+    };
+
+    let stream = tokio::time::timeout(timeout, connect_fut)
+        .await
+        .map_err(|_| format!("连接 {host}:{port} 超时"))?
+        .map_err(|e| format!("无法连接 {host}:{port}: {e}"))?;
+    let _ = stream.set_nodelay(true);
+    Ok(stream)
+}
+
 /// 探测本地 X11 端点是否可达。
 pub async fn probe_endpoint(endpoint: &X11Endpoint, timeout: Duration) -> Result<(), String> {
     match endpoint {
         X11Endpoint::Tcp { host, port } => {
-            tokio::time::timeout(timeout, tokio::net::TcpStream::connect((host.as_str(), *port)))
-                .await
-                .map_err(|_| format!("连接 {host}:{port} 超时"))?
-                .map_err(|e| format!("无法连接 {host}:{port}: {e}"))?;
+            let _ = connect_tcp_fast(host, *port, timeout).await?;
             Ok(())
         }
         X11Endpoint::Unix(path) => {
@@ -215,6 +258,78 @@ pub fn find_free_display_port() -> Result<(u16, u16), String> {
     find_free_display_port_in_range(6010, 6099)
 }
 
+/// 判断 Unix Socket 路径是否为 macOS XQuartz 的 launchd 按需拉起套接字。
+pub fn is_macos_launchd_xquartz_socket(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    raw.contains("com.apple.launchd") && raw.contains("org.xquartz")
+}
+
+#[cfg(unix)]
+pub enum UnixAutoStatus {
+    Running(X11Target),
+    LaunchdReady(String),
+    Unavailable(String),
+}
+
+/// 只读探测 Unix/macOS 本机 X Server 状态（绝不主动连接 launchd socket 触发弹窗拉起 XQuartz）。
+#[cfg(unix)]
+pub async fn probe_unix_status_readonly() -> UnixAutoStatus {
+    let mut launchd_display: Option<String> = None;
+    let mut candidates: Vec<String> = Vec::new();
+    if let Ok(disp) = std::env::var("DISPLAY") {
+        let trimmed = disp.trim();
+        if !trimmed.is_empty() {
+            let p = Path::new(trimmed);
+            if trimmed.starts_with('/') && is_macos_launchd_xquartz_socket(p) && p.exists() {
+                launchd_display = Some(trimmed.to_string());
+            } else {
+                candidates.push(trimmed.to_string());
+            }
+        }
+    }
+    candidates.push("/tmp/.X11-unix/X0".to_string());
+    candidates.push("127.0.0.1:6000".to_string());
+
+    for raw in candidates {
+        let Ok(parsed) = parse_x11_address(&raw) else {
+            continue;
+        };
+        if probe_endpoint(&parsed.endpoint, Duration::from_millis(400))
+            .await
+            .is_ok()
+        {
+            let real_cookie =
+                super::protocol::read_system_xauth_cookie(parsed.display_num.as_deref());
+            return UnixAutoStatus::Running(X11Target {
+                endpoint: parsed.endpoint,
+                real_cookie,
+                display_label: parsed.display_label,
+            });
+        }
+    }
+
+    if let Some(disp) = launchd_display {
+        return UnixAutoStatus::LaunchdReady(disp);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if Path::new("/Applications/Utilities/XQuartz.app").exists() {
+            UnixAutoStatus::Unavailable(
+                "未检测到运行中的 XQuartz，请先启动 XQuartz 或重新登录系统激活 DISPLAY".into(),
+            )
+        } else {
+            UnixAutoStatus::Unavailable("未检测到 XQuartz，请先安装并启动 XQuartz".into())
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        UnixAutoStatus::Unavailable(
+            "未检测到可用的本地 X Server（请检查 DISPLAY 或启动 X11 服务）".into(),
+        )
+    }
+}
+
 #[cfg(unix)]
 pub async fn probe_unix_auto_target() -> Result<X11Target, String> {
     let mut candidates: Vec<String> = Vec::new();
@@ -231,10 +346,14 @@ pub async fn probe_unix_auto_target() -> Result<X11Target, String> {
         let Ok(parsed) = parse_x11_address(&raw) else {
             continue;
         };
-        if probe_endpoint(&parsed.endpoint, Duration::from_millis(600))
-            .await
-            .is_ok()
-        {
+        // macOS launchd socket 首次建连会按需冷启动 XQuartz（约 1.5–3s），需给予足够超时避免误判失败
+        let timeout = match &parsed.endpoint {
+            X11Endpoint::Unix(p) if is_macos_launchd_xquartz_socket(p) => {
+                Duration::from_millis(3500)
+            }
+            _ => Duration::from_millis(600),
+        };
+        if probe_endpoint(&parsed.endpoint, timeout).await.is_ok() {
             let real_cookie =
                 super::protocol::read_system_xauth_cookie(parsed.display_num.as_deref());
             return Ok(X11Target {
@@ -486,11 +605,220 @@ impl Drop for ManagedXServer {
     }
 }
 
+/// 构造托管 VcXsrv 的优化启动参数：
+/// - `+bs`：启用 Backing Store，本地缓存遮挡窗口像素，减少远端 Expose 重绘往返；
+/// - `-dpi auto`：自适应 Windows 原生 DPI，保证高分屏清晰渲染；
+/// - `-notrayicon`：隐藏冗余系统托盘图标，实现 IDE 内无感集成；
+/// - `-nolisten inet6` / `-nolisten hyperv`：仅监听 IPv4 回环，消除无效监听开销与报错；
+/// - `-noreset`：最后一个窗口关闭时保持热态，后续弹窗毫秒级响应；
+/// - `-auth <xauth_path>`：强制 Cookie 鉴权，严禁 `-ac`。
+pub fn build_vcxsrv_args(display_num: u16, xauth_path: &Path) -> Vec<std::ffi::OsString> {
+    vec![
+        format!(":{display_num}").into(),
+        "-multiwindow".into(),
+        "-clipboard".into(),
+        "-wgl".into(),
+        "+bs".into(),
+        "-dpi".into(),
+        "auto".into(),
+        "-notrayicon".into(),
+        "-nolisten".into(),
+        "inet6".into(),
+        "-nolisten".into(),
+        "hyperv".into(),
+        "-noreset".into(),
+        "-silent-dup-error".into(),
+        "-auth".into(),
+        xauth_path.as_os_str().to_os_string(),
+    ]
+}
+
+#[cfg(windows)]
+pub const SILENT_COMSPEC_ENV: &str = "GLANCE_X11_SILENT_COMSPEC";
+#[cfg(windows)]
+pub const REAL_COMSPEC_ENV: &str = "GLANCE_X11_REAL_COMSPEC";
+
+/// 从 Windows 原始命令行（`GetCommandLineW`）中剥离前导可执行文件路径，提取以 `/c` 开头的参数尾部。
+/// 兼容 UCRT `_popen` 在 `COMSPEC` 路径含空格时不加引号（如 `D:\Program Files\Glance IDE\glance-ide.exe /c ...`）
+/// 以及 8.3 短路径名（如 `ADMINI~1`）场景。
+pub fn extract_silent_cmd_tail<'a>(raw_cmdline: &'a str, exe_hint: Option<&str>) -> Option<&'a str> {
+    let trimmed = raw_cmdline.trim_start();
+    if let Some(after_open) = trimmed.strip_prefix('"') {
+        if let Some(close_idx) = after_open.find('"') {
+            let tail = after_open[close_idx + 1..].trim_start();
+            if is_cmd_c_tail(tail) {
+                return Some(tail);
+            }
+        }
+    }
+
+    if let Some(exe) = exe_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        if trimmed.len() >= exe.len() && trimmed.is_char_boundary(exe.len()) {
+            let (prefix, rest) = trimmed.split_at(exe.len());
+            if prefix.eq_ignore_ascii_case(exe) {
+                let tail = rest.trim_start();
+                if is_cmd_c_tail(tail) {
+                    return Some(tail);
+                }
+            }
+        }
+    }
+
+    let bytes = trimmed.as_bytes();
+    for i in 0..bytes.len().saturating_sub(3) {
+        if bytes[i].is_ascii_whitespace()
+            && bytes[i + 1] == b'/'
+            && (bytes[i + 2] == b'c' || bytes[i + 2] == b'C')
+            && bytes[i + 3].is_ascii_whitespace()
+        {
+            return Some(&trimmed[i + 1..]);
+        }
+    }
+    None
+}
+
+fn is_cmd_c_tail(tail: &str) -> bool {
+    let bytes = tail.as_bytes();
+    bytes.len() >= 3
+        && bytes[0] == b'/'
+        && (bytes[1] == b'c' || bytes[1] == b'C')
+        && bytes[2].is_ascii_whitespace()
+}
+
+/// 检查 PE 可执行文件是否为 `IMAGE_SUBSYSTEM_WINDOWS_GUI`（2），确保作为 `COMSPEC` 代理启动时不分配控制台窗口。
+pub fn is_windows_gui_pe_bytes(bytes: &[u8]) -> bool {
+    const IMAGE_SUBSYSTEM_WINDOWS_GUI: u16 = 2;
+    if bytes.len() < 0x40 || &bytes[0..2] != b"MZ" {
+        return false;
+    }
+    let pe_off = u32::from_le_bytes([bytes[0x3c], bytes[0x3d], bytes[0x3e], bytes[0x3f]]) as usize;
+    let sig_end = match pe_off.checked_add(4) {
+        Some(v) => v,
+        None => return false,
+    };
+    if bytes.get(pe_off..sig_end) != Some(b"PE\0\0") {
+        return false;
+    }
+    let subsys_off = match pe_off.checked_add(24 + 68) {
+        Some(v) => v,
+        None => return false,
+    };
+    let Some(slice) = bytes.get(subsys_off..subsys_off + 2) else {
+        return false;
+    };
+    u16::from_le_bytes([slice[0], slice[1]]) == IMAGE_SUBSYSTEM_WINDOWS_GUI
+}
+
+#[cfg(windows)]
+fn is_windows_gui_exe(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut header = vec![0u8; 4096];
+    let Ok(n) = file.read(&mut header) else {
+        return false;
+    };
+    is_windows_gui_pe_bytes(&header[..n])
+}
+
+#[cfg(windows)]
+fn default_system_cmd_path() -> std::ffi::OsString {
+    std::env::var_os("SystemRoot")
+        .map(|root| PathBuf::from(root).join("System32").join("cmd.exe").into_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from(r"C:\Windows\System32\cmd.exe"))
+}
+
+#[cfg(windows)]
+fn resolve_silent_comspec_proxy() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    if exe.is_file() && is_windows_gui_exe(&exe) {
+        Some(exe)
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+mod win32_console {
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCommandLineW() -> *const u16;
+        fn AttachConsole(dw_process_id: u32) -> i32;
+    }
+
+    pub(super) fn raw_command_line() -> Option<String> {
+        let ptr = unsafe { GetCommandLineW() };
+        if ptr.is_null() {
+            return None;
+        }
+        let mut len = 0usize;
+        unsafe {
+            while *ptr.add(len) != 0 && len < 32_768 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(ptr, len);
+            Some(String::from_utf16_lossy(slice))
+        }
+    }
+
+    pub(super) fn attach_parent_console() {
+        unsafe {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
+/// 若当前进程由托管 VcXsrv 经 `COMSPEC` 拉起（用于静默执行 `xkbcomp`），则以 `CREATE_NO_WINDOW`
+/// 转发给真实 `cmd.exe` 并返回子进程退出码；普通启动直接返回 `None`。
+#[cfg(windows)]
+pub fn maybe_run_silent_comspec_proxy() -> Option<i32> {
+    use std::os::windows::process::CommandExt;
+
+    if std::env::var_os(SILENT_COMSPEC_ENV).is_none() {
+        return None;
+    }
+
+    let raw = win32_console::raw_command_line()?;
+    let exe_hint = std::env::current_exe()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned());
+    let Some(tail) = extract_silent_cmd_tail(&raw, exe_hint.as_deref()) else {
+        return Some(1);
+    };
+
+    let real_cmd = std::env::var_os(REAL_COMSPEC_ENV)
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(default_system_cmd_path);
+
+    let status = std::process::Command::new(&real_cmd)
+        .raw_arg(tail)
+        .env("COMSPEC", &real_cmd)
+        .env_remove(SILENT_COMSPEC_ENV)
+        .env_remove(REAL_COMSPEC_ENV)
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .status();
+
+    match status {
+        Ok(s) => Some(s.code().unwrap_or(0)),
+        Err(_) => Some(1),
+    }
+}
+
+/// Debug 构建在 Windows GUI 子系统下运行时附加父控制台，保留 `npm run tauri dev` 终端日志输出。
+#[cfg(windows)]
+pub fn attach_parent_console_for_debug() {
+    win32_console::attach_parent_console();
+}
+
 #[cfg(windows)]
 pub async fn spawn_managed_vcxsrv(
     exe_path: &Path,
     temp_dir: &Path,
     real_cookie: [u8; 16],
+    should_cancel: impl Fn() -> bool,
 ) -> Result<ManagedXServer, String> {
     let (port, display_num) = find_free_display_port()?;
     let display_str = display_num.to_string();
@@ -501,14 +829,15 @@ pub async fn spawn_managed_vcxsrv(
     if let Some(dir) = exe_path.parent() {
         cmd.current_dir(dir);
     }
-    cmd.arg(format!(":{display_num}"))
-        .arg("-multiwindow")
-        .arg("-clipboard")
-        .arg("-wgl")
-        .arg("-noreset")
-        .arg("-silent-dup-error")
-        .arg("-auth")
-        .arg(&xauth_path)
+    if let Some(proxy_exe) = resolve_silent_comspec_proxy() {
+        let real_comspec = std::env::var_os("COMSPEC")
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(default_system_cmd_path);
+        cmd.env("COMSPEC", proxy_exe)
+            .env(SILENT_COMSPEC_ENV, "1")
+            .env(REAL_COMSPEC_ENV, real_comspec);
+    }
+    cmd.args(build_vcxsrv_args(display_num, &xauth_path))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -541,7 +870,12 @@ pub async fn spawn_managed_vcxsrv(
         port,
     };
 
-    for _ in 0..50 {
+    // 高频短步长轮询（25ms），就绪即刻返回且可在配置变更/退出时毫秒级中止
+    for _ in 0..200 {
+        if should_cancel() {
+            server.stop();
+            return Err("X11 配置已变更，已取消启动托管 VcXsrv".into());
+        }
         match server.child.try_wait() {
             Ok(Some(status)) => {
                 server.stop();
@@ -560,7 +894,7 @@ pub async fn spawn_managed_vcxsrv(
             }
         }
 
-        if probe_endpoint(&endpoint, Duration::from_millis(80))
+        if probe_endpoint(&endpoint, Duration::from_millis(50))
             .await
             .is_ok()
         {
@@ -571,7 +905,7 @@ pub async fn spawn_managed_vcxsrv(
             );
             return Ok(server);
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
 
     server.stop();
@@ -716,5 +1050,90 @@ mod tests {
         #[cfg(target_pointer_width = "64")]
         assert_eq!(win32_job::extended_limit_info_size(), 144);
         assert!(win32_job::create_kill_on_close_job().is_ok());
+    }
+
+    #[test]
+    fn build_vcxsrv_args_includes_perf_and_security_flags() {
+        let auth_path = Path::new("/tmp/test-xauth");
+        let args: Vec<String> = build_vcxsrv_args(12, auth_path)
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args[0], ":12");
+        assert!(args.contains(&"-multiwindow".to_string()));
+        assert!(args.contains(&"+bs".to_string()));
+        assert!(args.contains(&"-notrayicon".to_string()));
+        assert!(args.contains(&"-noreset".to_string()));
+        assert!(args.windows(2).any(|w| w == ["-dpi", "auto"]));
+        assert!(args.windows(2).any(|w| w == ["-nolisten", "inet6"]));
+        assert!(args.windows(2).any(|w| w == ["-nolisten", "hyperv"]));
+        assert!(args.windows(2).any(|w| w == ["-auth", "/tmp/test-xauth"]));
+        assert!(!args.contains(&"-ac".to_string()), "绝不允许传入 -ac");
+    }
+
+    #[test]
+    fn resolve_tcp_fast_addrs_prefers_ipv4_for_localhost_and_skips_dns_for_ip() {
+        let lo = resolve_tcp_fast_addrs("localhost", 6000).unwrap();
+        assert_eq!(lo.len(), 2);
+        assert_eq!(lo[0], SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 6000));
+        assert_eq!(lo[1], SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 6000));
+
+        let ip4 = resolve_tcp_fast_addrs("127.0.0.1", 6010).unwrap();
+        assert_eq!(ip4, vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 6010)]);
+
+        let ip6 = resolve_tcp_fast_addrs("::1", 6000).unwrap();
+        assert_eq!(ip6, vec![SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 6000)]);
+
+        assert!(resolve_tcp_fast_addrs("xserver.internal", 6000).is_none());
+    }
+
+    #[test]
+    fn is_macos_launchd_xquartz_socket_detects_launchd_paths() {
+        assert!(is_macos_launchd_xquartz_socket(Path::new(
+            "/private/tmp/com.apple.launchd.abc123/org.xquartz:0"
+        )));
+        assert!(!is_macos_launchd_xquartz_socket(Path::new("/tmp/.X11-unix/X0")));
+    }
+
+    #[test]
+    fn extract_silent_cmd_tail_handles_quoted_spaced_and_short_paths() {
+        // UCRT _popen 在 COMSPEC 含空格且不加引号时的真实格式
+        let raw_spaced = r#"D:\Program Files\Glance IDE\glance-ide.exe /c ""e:\xkbcomp" -w 1 "a.xkm"""#;
+        assert_eq!(
+            extract_silent_cmd_tail(raw_spaced, Some(r"D:\Program Files\Glance IDE\glance-ide.exe")),
+            Some(r#"/c ""e:\xkbcomp" -w 1 "a.xkm"""#)
+        );
+
+        // 带引号的 argv0
+        let raw_quoted = r#""D:\Program Files\Glance IDE\glance-ide.exe" /C ""xkbcomp" -xkm""#;
+        assert_eq!(
+            extract_silent_cmd_tail(raw_quoted, None),
+            Some(r#"/C ""xkbcomp" -xkm""#)
+        );
+
+        // 8.3 短路径名（与 current_exe 不完全一致时的兜底扫描）
+        let raw_short = r#"C:\Users\ADMINI~1\Glance IDE\glance-ide.exe /c ""xkbcomp" -w 1""#;
+        assert_eq!(
+            extract_silent_cmd_tail(raw_short, Some(r"C:\Users\Administrator\Glance IDE\glance-ide.exe")),
+            Some(r#"/c ""xkbcomp" -w 1""#)
+        );
+
+        // 非 /c 命令应被拒绝
+        assert!(extract_silent_cmd_tail(r#"D:\Glance\glance-ide.exe --version"#, None).is_none());
+    }
+
+    #[test]
+    fn is_windows_gui_pe_bytes_distinguishes_gui_and_console() {
+        let mut pe = vec![0u8; 256];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        // GUI subsystem = 2
+        pe[0x80 + 24 + 68..0x80 + 24 + 70].copy_from_slice(&2u16.to_le_bytes());
+        assert!(is_windows_gui_pe_bytes(&pe));
+
+        // CUI/Console subsystem = 3
+        pe[0x80 + 24 + 68..0x80 + 24 + 70].copy_from_slice(&3u16.to_le_bytes());
+        assert!(!is_windows_gui_pe_bytes(&pe));
     }
 }

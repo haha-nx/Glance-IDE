@@ -491,6 +491,8 @@ pub async fn connect_profile(
     let pool = connection_profiles::pool_for_profile(&state.db, pid)?;
 
     let session_id = Uuid::new_v4();
+    // 发起 SSH 连接时顺带非阻塞预热托管 X Server，与网络握手并行，避免首开终端/弹窗冷启动等待
+    state.x11.prewarm();
     let auth = build_auth(&state, &row)?;
     let params = ConnectParams {
         host: row.host.clone(),

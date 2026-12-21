@@ -61,7 +61,7 @@ function ToggleSwitch({
 export function SettingsTabView() {
   const section = tabsStore((s) => s.settingsSection);
   const setSection = tabsStore((s) => s.setSettingsSection);
-  const [appInfo, setAppInfo] = useState({ name: "Glance IDE", version: "0.1.11" });
+  const [appInfo, setAppInfo] = useState({ name: "Glance IDE", version: "0.2.0" });
   const [actionMsg, setActionMsg] = useState<string | null>(null);
 
   const fontSize = settingsStore((s) => s.fontSize);
@@ -547,7 +547,7 @@ export function SettingsTabView() {
                             ? "bg-zinc-500"
                             : x11Status.running
                               ? "bg-emerald-400"
-                              : x11Status.mode === "managed_vcxsrv"
+                              : x11Status.mode === "managed_vcxsrv" || x11Status.mode === "external"
                                 ? "bg-sky-400"
                                 : "bg-amber-400"
                         }`}
