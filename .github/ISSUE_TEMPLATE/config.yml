@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 📖 阅读 Glance IDE Issues 规范
+    url: https://github.com/haha-nx/Glance-IDE/blob/main/docs/Issues%E8%A7%84%E8%8C%83.md
+    about: 提交前请查看标题格式、日志路径、脱敏红线与标签说明
+  - name: 📋 查看更新日志 (CHANGELOG)
+    url: https://github.com/haha-nx/Glance-IDE/blob/main/CHANGELOG.md
+    about: 确认遇到的问题或需求是否已在最新版本中解决
+  - name: 🔒 私密上报安全漏洞
+    url: https://github.com/haha-nx/Glance-IDE/security/advisories/new
+    about: 涉及 SSH Host Key、凭据、X11 Cookie 或更新校验等安全问题请勿公开提 Issue

@@ -1,0 +1,33 @@
+name: 使用咨询 / 环境排障
+description: 咨询功能用法、远端 SSH/X11/LSP/WSL 环境配置问题
+title: "[Question] "
+labels: ["question", "status: needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        提交前可先查阅 [README](https://github.com/haha-nx/Glance-IDE/blob/main/README.md) 与 [Issues 规范](https://github.com/haha-nx/Glance-IDE/blob/main/docs/Issues%E8%A7%84%E8%8C%83.md)，并注意对日志和地址做脱敏处理。
+
+  - type: input
+    id: version
+    attributes:
+      label: Glance IDE 版本与本机系统
+      placeholder: 例如：v0.2.0 / macOS 15.2 arm64
+    validations:
+      required: true
+
+  - type: textarea
+    id: question
+    attributes:
+      label: 问题描述
+      description: 请清晰说明你想实现的目标、当前配置及遇到的卡点
+    validations:
+      required: true
+
+  - type: textarea
+    id: tried
+    attributes:
+      label: 已尝试的方法（可选）
+      description: 说明你已经排查或尝试过的步骤与现象，有助于更快定位
+    validations:
+      required: false
