@@ -17,6 +17,7 @@ interface SshReconnectState {
   beginManual(): SshReconnectAttempt;
   isActive(generation: number): boolean;
   finish(generation: number): void;
+  cancelActive(): boolean;
   cancelForLocalOpen(): boolean;
   consumeCancelledPendingRemote(): boolean;
   clearCancelledPendingRemote(): void;
@@ -70,6 +71,23 @@ export const sshReconnectStore = create<SshReconnectState>()((set, get) => ({
     if (get().generation === generation) {
       set({ reconnecting: false, attemptId: null });
     }
+  },
+
+  cancelActive: () => {
+    const cur = get();
+    const wasReconnecting = cur.reconnecting;
+    const attemptId = cur.attemptId;
+    set({
+      reconnecting: false,
+      attemptId: null,
+      generation: cur.generation + 1,
+      startupCancelled: true,
+      cancelledPendingRemote: false,
+    });
+    if (attemptId) {
+      void sshApi.cancelConnect(attemptId);
+    }
+    return wasReconnecting;
   },
 
   cancelForLocalOpen: () => {

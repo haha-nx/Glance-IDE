@@ -15,7 +15,10 @@ export function Modal({ title, children, onClose, footer, width = 420 }: ModalPr
   onCloseRef.current = onClose;
 
   useEffect(() => {
-    ref.current?.focus();
+    // 若子元素（如新建 SSH 连接弹窗中的 autoFocus 输入框）已获得焦点，避免把焦点抢回外层容器
+    if (ref.current && !ref.current.contains(document.activeElement)) {
+      ref.current.focus();
+    }
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.stopPropagation();

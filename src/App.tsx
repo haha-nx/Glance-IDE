@@ -135,8 +135,15 @@ export function App() {
       initiatorWindowLabel: string;
     }>("ssh:session-connected", (event) => {
       const payload = event.payload;
-      setSshLost((cur) => (cur?.deviceIdentityId === payload.deviceIdentityId ? null : cur));
-      if (payload.initiatorWindowLabel !== myLabel) {
+      setSshLost((cur) =>
+        cur?.deviceIdentityId === payload.deviceIdentityId ||
+        payload.initiatorWindowLabel === myLabel
+          ? null
+          : cur,
+      );
+      if (payload.initiatorWindowLabel === myLabel) {
+        setSshReconnectFail(null);
+      } else {
         const root = explorerStore.getState().rootPath;
         if (root && root.startsWith(`remote://${payload.deviceIdentityId}`)) {
           void explorerStore.getState().refresh(root, { silent: true });

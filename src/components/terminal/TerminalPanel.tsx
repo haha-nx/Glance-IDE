@@ -34,6 +34,18 @@ import {
   type TermTabItem,
 } from "./terminalTypes";
 
+function resolveLocalTerminalCwd(root: string | null): string | null {
+  if (!root) return null;
+  const trimmed = root.trim();
+  if (!trimmed || trimmed.startsWith("remote://") || trimmed.startsWith("wsl://")) {
+    return null;
+  }
+  const normalized = trimmed.startsWith("local://")
+    ? trimmed.slice("local://".length).trim()
+    : trimmed;
+  return normalized || null;
+}
+
 export function TerminalPanel({
   visible = true,
   onClose,
@@ -244,11 +256,11 @@ export function TerminalPanel({
     [scheduleExplorerSync],
   );
 
-  // 打开本机终端
+  // 打开本机终端（若当前打开了本机文件夹，则直接在对应目录启动）
   const openLocalTerminal = useCallback(
-    (targetPaneId?: string) => {
+    (targetPaneId?: string, cwd: string | null = null) => {
       return attachTerminal("本机终端", "local", async (onEvent) => {
-        return terminalApi.openLocal(null, onEvent);
+        return terminalApi.openLocal(cwd, onEvent);
       }, targetPaneId);
     },
     [attachTerminal],
@@ -328,8 +340,8 @@ export function TerminalPanel({
         }
       }
 
-      // 4. 否则打开本机系统终端
-      await openLocalTerminal(targetPaneId);
+      // 4. 否则打开本机系统终端（自动定位到当前打开的本机文件夹）
+      await openLocalTerminal(targetPaneId, resolveLocalTerminalCwd(root));
     },
     [wslDistros, openSshTerminal, openWslTerminal, openLocalTerminal],
   );

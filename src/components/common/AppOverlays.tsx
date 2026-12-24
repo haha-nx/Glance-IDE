@@ -1,11 +1,12 @@
 import { calcPercent, formatBytes, formatSpeed } from "../../lib/format";
 import { explorerStore } from "../../stores/explorer";
+import { sshReconnectStore } from "../../stores/sshReconnect";
 import { tabsStore } from "../../stores/tabs";
 import { requestApplyUpdate, updaterStore } from "../../stores/updater";
 import type { ConnectionProfileDto } from "../../types/ssh";
 import type { SettingsSection } from "../../stores/settings";
 import { Button, DangerButton, Modal, PrimaryButton } from "./Modal";
-import { IconWarning } from "./icons";
+import { IconClose, IconWarning } from "./icons";
 
 export interface SshReconnectFailState {
   profile: ConnectionProfileDto;
@@ -37,7 +38,7 @@ export interface AppOverlaysProps {
   onSwitchPanel: (panel: string) => void;
 }
 
-/** 窗口级悬浮更新提示 + 退出/更新/SSH 重连确认模态框 */
+/** 窗口级右下角非阻塞浮窗（更新提示 / SSH 重连提示）+ 退出与更新未保存确认模态框 */
 export function AppOverlays({
   pendingUpdatePath,
   onClearPendingUpdate,
@@ -60,107 +61,247 @@ export function AppOverlays({
   const updateDownloadProgress = updaterStore((s) => s.downloadProgress);
   const updateDownloadResult = updaterStore((s) => s.downloadResult);
   const updateApplying = updaterStore((s) => s.applying);
+  const reconnecting = sshReconnectStore((s) => s.reconnecting);
+
+  const showUpdatePrompt = Boolean(updatePromptVisible && updateResult?.hasUpdate);
 
   return (
     <>
-      {/* 仅在「自动检测更新」开启且检测到新版本时展示的右下角更新提示 */}
-      {updatePromptVisible && updateResult?.hasUpdate && (
-        <div className="fixed bottom-9 right-4 z-40 w-80 rounded-lg border border-sky-500/50 bg-zinc-900 p-3.5 text-xs text-zinc-200 shadow-2xl">
-          <div className="flex items-start justify-between gap-2">
-            <div>
-              <div className="flex items-center gap-1.5 font-semibold text-zinc-100">
-                <span className="h-2 w-2 rounded-full bg-sky-400" />
-                <span>发现新版本 v{updateResult.latestVersion}</span>
-              </div>
-              <p className="mt-1 text-[11px] text-zinc-400">
-                当前版本 v{updateResult.currentVersion}，GitHub 端已发布新版更新。
-              </p>
-            </div>
-            <button
-              onClick={() => updaterStore.getState().dismissPrompt()}
-              className="flex h-6 w-6 items-center justify-center rounded text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-200"
-              title="关闭"
-              aria-label="关闭更新提示"
+      {/* 右下角非阻塞浮窗堆叠容器：z-40 严格低于模态弹窗（z-50），不抢占新建 SSH 连接等弹窗焦点 */}
+      {(showUpdatePrompt || sshReconnectFail || sshLost) && (
+        <div className="pointer-events-none fixed bottom-9 right-4 z-40 flex w-[340px] max-w-[calc(100vw-32px)] flex-col gap-2.5">
+          {/* 远程 SSH 自动重连失败浮窗 */}
+          {sshReconnectFail && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="pointer-events-auto rounded-lg border border-[var(--glance-warning-border)] bg-zinc-900 p-3.5 text-xs text-zinc-200 shadow-2xl"
             >
-              ✕
-            </button>
-          </div>
-          {updateDownloading && updateDownloadProgress && (
-            <div className="mt-2.5 space-y-1">
-              <div className="flex items-center justify-between text-[11px] text-zinc-400">
-                <span>正在下载更新…</span>
-                <span className="font-mono text-sky-400">
-                  {calcPercent(
-                    updateDownloadProgress.downloadedBytes,
-                    updateDownloadProgress.totalBytes,
-                  )}
-                  %
-                  {updateDownloadProgress.speedBytesPerSec > 0
-                    ? ` · ${formatSpeed(updateDownloadProgress.speedBytesPerSec)}`
-                    : ""}
-                </span>
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 font-semibold text-zinc-100">
+                    <IconWarning size={14} className="shrink-0 text-amber-400" />
+                    <span className="truncate">无法连接到远程设备</span>
+                  </div>
+                  <p className="mt-1 truncate font-mono text-[11px] text-sky-400">
+                    {sshReconnectFail.profile.name || sshReconnectFail.profile.host}:
+                    {sshReconnectFail.profile.port}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={onClearSshReconnectFail}
+                  className="flex h-6 w-6 shrink-0 items-center justify-center rounded text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-200"
+                  title="关闭"
+                >
+                  <IconClose size={12} />
+                </button>
               </div>
-              <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
-                <div
-                  className="h-full bg-sky-500 transition-all duration-150"
-                  style={{
-                    width: `${calcPercent(
-                      updateDownloadProgress.downloadedBytes,
-                      updateDownloadProgress.totalBytes,
-                    )}%`,
+              <div className="mt-2 max-h-20 overflow-y-auto rounded border border-[var(--glance-danger-border)] bg-[var(--glance-danger-bg)] px-2 py-1.5 font-mono text-[11px] text-[var(--glance-danger-text)] break-all select-text">
+                {sshReconnectFail.reason}
+              </div>
+              <div className="mt-3 flex items-center justify-end gap-1.5">
+                <Button
+                  type="button"
+                  onClick={() => {
+                    onClearSshReconnectFail();
+                    onSwitchPanel("remote");
                   }}
-                />
-              </div>
-            </div>
-          )}
-          {updateDownloadResult && (
-            <p className="mt-2 rounded border border-emerald-700/50 bg-emerald-950/30 px-2 py-1 text-[11px] text-emerald-300">
-              {updateDownloadResult.installMode === "manual"
-                ? `已下载：${updateDownloadResult.savedPath}`
-                : `更新包已就绪 (${formatBytes(updateDownloadResult.size)})，可一键重启完成升级`}
-            </p>
-          )}
-          <div className="mt-3 flex items-center justify-end gap-2">
-            <Button
-              onClick={() => {
-                updaterStore.getState().dismissPrompt();
-                onOpenSettings("updates");
-              }}
-              className="border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-[11px] text-zinc-300 hover:bg-zinc-700"
-            >
-              查看详情
-            </Button>
-            {updateDownloading ? (
-              <Button
-                onClick={() => void updaterStore.getState().cancelDownload()}
-                className="border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-[11px] text-red-300 hover:bg-zinc-700"
-              >
-                取消下载
-              </Button>
-            ) : updateDownloadResult ? (
-              <PrimaryButton
-                disabled={updateApplying}
-                onClick={() => requestApplyUpdate(updateDownloadResult.savedPath)}
-                className="px-2.5 py-1 text-[11px]"
-              >
-                {updateApplying
-                  ? "正在准备重启…"
-                  : updateDownloadResult.installMode === "manual"
-                    ? "启动安装"
-                    : "立即重启更新"}
-              </PrimaryButton>
-            ) : (
-              updateResult.assetUrl && (
+                  className="border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-[11px] text-zinc-300 hover:bg-zinc-700"
+                >
+                  远程配置
+                </Button>
+                <Button
+                  type="button"
+                  onClick={() => {
+                    onClearSshReconnectFail();
+                    void explorerStore.getState().closeRoot();
+                    onSwitchPanel("explorer");
+                  }}
+                  className="border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-[11px] text-zinc-300 hover:bg-zinc-700"
+                >
+                  切到本地
+                </Button>
                 <PrimaryButton
-                  disabled={updateDownloading}
-                  onClick={() => void updaterStore.getState().downloadLatestInstaller()}
+                  type="button"
+                  disabled={reconnecting}
+                  onClick={() => onRetrySsh(sshReconnectFail.profile)}
                   className="px-2.5 py-1 text-[11px]"
                 >
-                  下载更新
+                  {reconnecting ? "重连中…" : "重试连接"}
                 </PrimaryButton>
-              )
-            )}
-          </div>
+              </div>
+            </div>
+          )}
+
+          {/* 运行中的 SSH 会话意外掉线浮窗 */}
+          {sshLost && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="pointer-events-auto rounded-lg border border-[var(--glance-warning-border)] bg-zinc-900 p-3.5 text-xs text-zinc-200 shadow-2xl"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 font-semibold text-zinc-100">
+                    <IconWarning size={14} className="shrink-0 text-amber-400" />
+                    <span className="truncate">远程设备连接已断开</span>
+                  </div>
+                  <p className="mt-1 truncate font-mono text-[11px] text-sky-400">
+                    {sshLost.deviceName || sshLost.endpoint}
+                    {sshLost.deviceName ? ` (${sshLost.endpoint})` : ""}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={onClearSshLost}
+                  className="flex h-6 w-6 shrink-0 items-center justify-center rounded text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-200"
+                  title="关闭"
+                >
+                  <IconClose size={12} />
+                </button>
+              </div>
+              <p className="mt-1.5 text-[11px] text-zinc-400">
+                远程文件与终端暂不可用，可重新连接或切回本地。
+              </p>
+              <div className="mt-3 flex items-center justify-end gap-1.5">
+                <Button
+                  type="button"
+                  onClick={() => {
+                    const lost = sshLost;
+                    onClearSshLost();
+                    void explorerStore.getState().closeRoot();
+                    onSwitchPanel("explorer");
+                    window.dispatchEvent(
+                      new CustomEvent("glance:session-disconnected", {
+                        detail: { deviceIdentityId: lost.deviceIdentityId },
+                      }),
+                    );
+                  }}
+                  className="border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-[11px] text-zinc-300 hover:bg-zinc-700"
+                >
+                  断开连接
+                </Button>
+                <PrimaryButton
+                  type="button"
+                  disabled={reconnecting}
+                  onClick={() => {
+                    const lost = sshLost;
+                    onClearSshLost();
+                    onReconnectLostSession(lost);
+                  }}
+                  className="px-2.5 py-1 text-[11px]"
+                >
+                  {reconnecting ? "重连中…" : "重新连接"}
+                </PrimaryButton>
+              </div>
+            </div>
+          )}
+
+          {/* 仅在「自动检测更新」开启且检测到新版本时展示的右下角更新提示 */}
+          {showUpdatePrompt && updateResult && (
+            <div className="pointer-events-auto rounded-lg border border-sky-500/50 bg-zinc-900 p-3.5 text-xs text-zinc-200 shadow-2xl">
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <div className="flex items-center gap-1.5 font-semibold text-zinc-100">
+                    <span className="h-2 w-2 rounded-full bg-sky-400" />
+                    <span>发现新版本 v{updateResult.latestVersion}</span>
+                  </div>
+                  <p className="mt-1 text-[11px] text-zinc-400">
+                    当前版本 v{updateResult.currentVersion}，GitHub 端已发布新版更新。
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => updaterStore.getState().dismissPrompt()}
+                  className="flex h-6 w-6 shrink-0 items-center justify-center rounded text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-200"
+                  title="关闭"
+                >
+                  <IconClose size={12} />
+                </button>
+              </div>
+              {updateDownloading && updateDownloadProgress && (
+                <div className="mt-2.5 space-y-1">
+                  <div className="flex items-center justify-between text-[11px] text-zinc-400">
+                    <span>正在下载更新…</span>
+                    <span className="font-mono text-sky-400">
+                      {calcPercent(
+                        updateDownloadProgress.downloadedBytes,
+                        updateDownloadProgress.totalBytes,
+                      )}
+                      %
+                      {updateDownloadProgress.speedBytesPerSec > 0
+                        ? ` · ${formatSpeed(updateDownloadProgress.speedBytesPerSec)}`
+                        : ""}
+                    </span>
+                  </div>
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
+                    <div
+                      className="h-full bg-sky-500 transition-all duration-150"
+                      style={{
+                        width: `${calcPercent(
+                          updateDownloadProgress.downloadedBytes,
+                          updateDownloadProgress.totalBytes,
+                        )}%`,
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
+              {updateDownloadResult && (
+                <p className="mt-2 rounded border border-emerald-700/50 bg-emerald-950/30 px-2 py-1 text-[11px] text-emerald-300">
+                  {updateDownloadResult.installMode === "manual"
+                    ? `已下载：${updateDownloadResult.savedPath}`
+                    : `更新包已就绪 (${formatBytes(updateDownloadResult.size)})，可一键重启完成升级`}
+                </p>
+              )}
+              <div className="mt-3 flex items-center justify-end gap-2">
+                <Button
+                  type="button"
+                  onClick={() => {
+                    updaterStore.getState().dismissPrompt();
+                    onOpenSettings("updates");
+                  }}
+                  className="border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-[11px] text-zinc-300 hover:bg-zinc-700"
+                >
+                  查看详情
+                </Button>
+                {updateDownloading ? (
+                  <Button
+                    type="button"
+                    onClick={() => void updaterStore.getState().cancelDownload()}
+                    className="border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-[11px] text-red-300 hover:bg-zinc-700"
+                  >
+                    取消下载
+                  </Button>
+                ) : updateDownloadResult ? (
+                  <PrimaryButton
+                    type="button"
+                    disabled={updateApplying}
+                    onClick={() => requestApplyUpdate(updateDownloadResult.savedPath)}
+                    className="px-2.5 py-1 text-[11px]"
+                  >
+                    {updateApplying
+                      ? "正在准备重启…"
+                      : updateDownloadResult.installMode === "manual"
+                        ? "启动安装"
+                        : "立即重启更新"}
+                  </PrimaryButton>
+                ) : (
+                  updateResult.assetUrl && (
+                    <PrimaryButton
+                      type="button"
+                      disabled={updateDownloading}
+                      onClick={() => void updaterStore.getState().downloadLatestInstaller()}
+                      className="px-2.5 py-1 text-[11px]"
+                    >
+                      下载更新
+                    </PrimaryButton>
+                  )
+                )}
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -216,124 +357,6 @@ export function AppOverlays({
           }
         >
           <p className="text-sm text-zinc-300">有未保存的文件，退出将丢失这些修改。是否保存全部更改？</p>
-        </Modal>
-      )}
-
-      {/* 远程 SSH 设备自动重连失败弹窗 */}
-      {sshReconnectFail && (
-        <Modal
-          title="无法连接到远程设备"
-          onClose={onClearSshReconnectFail}
-          footer={
-            <div className="flex w-full items-center justify-between">
-              <Button
-                onClick={() => {
-                  onClearSshReconnectFail();
-                  onSwitchPanel("remote");
-                }}
-              >
-                打开远程配置
-              </Button>
-              <div className="flex gap-2">
-                <Button
-                  onClick={() => {
-                    onClearSshReconnectFail();
-                    void explorerStore.getState().closeRoot();
-                    onSwitchPanel("explorer");
-                  }}
-                >
-                  切换到本地
-                </Button>
-                <PrimaryButton
-                  onClick={() => {
-                    const prof = sshReconnectFail.profile;
-                    onRetrySsh(prof);
-                  }}
-                >
-                  重试连接
-                </PrimaryButton>
-              </div>
-            </div>
-          }
-        >
-          <div className="space-y-3 text-sm">
-            <div className="flex items-center gap-2 text-amber-400">
-              <IconWarning size={18} />
-              <span className="font-medium text-zinc-100">
-                自动重新连接远程 SSH 设备失败
-              </span>
-            </div>
-            <p className="text-xs text-zinc-300">
-              检测到您上次退出前处于远程工作区（
-              <span className="font-mono text-sky-400">
-                {sshReconnectFail.profile.name || sshReconnectFail.profile.host}:
-                {sshReconnectFail.profile.port}
-              </span>
-              ），本次启动尝试连接失败：
-            </p>
-            <div className="rounded border border-red-900/60 bg-red-950/40 p-2.5 font-mono text-xs text-red-300 break-all select-text">
-              {sshReconnectFail.reason}
-            </div>
-            <p className="text-[11px] text-zinc-500">
-              您可以检查远端服务器网络与 SSH 服务状态后点击“重试连接”，或切换至本地工作区继续开发。
-            </p>
-          </div>
-        </Modal>
-      )}
-
-      {/* 运行中的 SSH 会话意外掉线（设备关机 / 断网） */}
-      {sshLost && (
-        <Modal
-          title="远程设备连接已断开"
-          onClose={onClearSshLost}
-          footer={
-            <div className="flex w-full items-center justify-between">
-              <Button
-                onClick={() => {
-                  const lost = sshLost;
-                  onClearSshLost();
-                  void explorerStore.getState().closeRoot();
-                  onSwitchPanel("explorer");
-                  window.dispatchEvent(
-                    new CustomEvent("glance:session-disconnected", {
-                      detail: { deviceIdentityId: lost.deviceIdentityId },
-                    }),
-                  );
-                }}
-              >
-                断开连接
-              </Button>
-              <PrimaryButton
-                onClick={() => {
-                  const lost = sshLost;
-                  onClearSshLost();
-                  onReconnectLostSession(lost);
-                }}
-              >
-                重新连接
-              </PrimaryButton>
-            </div>
-          }
-        >
-          <div className="space-y-3 text-sm">
-            <div className="flex items-center gap-2 text-amber-400">
-              <IconWarning size={18} />
-              <span className="font-medium text-zinc-100">
-                与远程设备的连接已中断
-              </span>
-            </div>
-            <p className="text-xs text-zinc-300">
-              连接
-              <span className="mx-1 font-mono text-sky-400">
-                {sshLost.deviceName || sshLost.endpoint}
-                {sshLost.deviceName ? ` (${sshLost.endpoint})` : ""}
-              </span>
-              已断开，可能是设备关机、休眠或网络中断。远程文件操作与终端将不可用。
-            </p>
-            <p className="text-[11px] text-zinc-500">
-              选择「重新连接」重建会话并恢复远程工作区，或「断开连接」切回本地工作区。
-            </p>
-          </div>
         </Modal>
       )}
     </>

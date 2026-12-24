@@ -4,6 +4,7 @@ import { wslApi } from "../../services/wsl";
 import { appApi } from "../../services/files";
 import { workspaceApi } from "../../services/workspace";
 import { explorerStore } from "../../stores/explorer";
+import { sshReconnectStore } from "../../stores/sshReconnect";
 import { takePendingProfileConnect, takePendingPrefill } from "../../lib/windowState";
 import { IS_MAC } from "../../lib/platform";
 import {
@@ -117,6 +118,8 @@ export function RemotePanel() {
 
   // 当前窗口连接 SSH
   async function connectCurrentWindow(profile: ConnectionProfileDto) {
+    // 手动发起新连接时取消后台尚未结束的旧自动重连，避免旧连接超时后弹出过期提示
+    sshReconnectStore.getState().cancelActive();
     setConnectingId(profile.id);
     setConnectError(null);
     try {

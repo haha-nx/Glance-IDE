@@ -499,19 +499,59 @@ async fn open_process_terminal(
     })
 }
 
+/// 规范化本机终端工作目录：
+/// - 自动剥离 `local://` 前缀；
+/// - Windows 下将裸盘符（如 `E:`）补全为根目录 `E:\`；
+/// - 若传入文件路径则回退其父目录；若目录不存在/未指定则温和回退至用户主目录，避免终端启动失败。
+pub(crate) fn resolve_local_cwd(cwd: Option<&str>) -> Option<std::path::PathBuf> {
+    if let Some(raw) = cwd {
+        let trimmed = raw.trim();
+        let stripped = trimmed.strip_prefix("local://").unwrap_or(trimmed).trim();
+        if !stripped.is_empty() {
+            #[cfg(windows)]
+            let candidate = {
+                let bytes = stripped.as_bytes();
+                if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                    std::path::PathBuf::from(format!("{stripped}\\"))
+                } else {
+                    std::path::PathBuf::from(stripped)
+                }
+            };
+            #[cfg(not(windows))]
+            let candidate = std::path::PathBuf::from(stripped);
+
+            if candidate.is_dir() {
+                return Some(candidate);
+            }
+            if candidate.is_file() {
+                if let Some(parent) = candidate.parent().filter(|p| p.is_dir()) {
+                    return Some(parent.to_path_buf());
+                }
+            }
+            log::warn!(
+                "本机终端工作目录不存在或不可访问，将回退默认目录: {}",
+                candidate.display()
+            );
+        }
+    }
+    dirs::home_dir().filter(|p| p.is_dir())
+}
+
 /// 打开本机终端（Windows: powershell.exe；Unix: 用户默认 shell，经真实 PTY）
 pub async fn open_local_terminal(
     registry: Arc<TerminalRegistry>,
     cwd: Option<&str>,
     output: EventSink,
 ) -> Result<TerminalInfo, String> {
+    let resolved = resolve_local_cwd(cwd);
+    let resolved_str = resolved.as_deref().and_then(|p| p.to_str());
     #[cfg(windows)]
     {
-        open_process_terminal(registry, "powershell.exe", &["-NoLogo"], cwd, output).await
+        open_process_terminal(registry, "powershell.exe", &["-NoLogo"], resolved_str, output).await
     }
     #[cfg(unix)]
     {
-        open_unix_pty_terminal(registry, cwd, output).await
+        open_unix_pty_terminal(registry, resolved_str, output).await
     }
 }
 
@@ -910,4 +950,36 @@ pub async fn exec_capture(
         String::from_utf8_lossy(&stderr).into_owned(),
         exit_code.unwrap_or(-1),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_local_cwd_handles_dir_local_uri_file_and_missing() {
+        let base = std::env::temp_dir().join(format!("glance-term-cwd-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let file = base.join("sample.txt");
+        std::fs::write(&file, b"ok").unwrap();
+
+        // 普通目录直接命中
+        assert_eq!(resolve_local_cwd(base.to_str()), Some(base.clone()));
+
+        // local:// URI 剥离前缀后命中
+        let uri = format!("local://{}", base.display());
+        assert_eq!(resolve_local_cwd(Some(&uri)), Some(base.clone()));
+
+        // 传入文件路径时回退到其父目录
+        assert_eq!(resolve_local_cwd(file.to_str()), Some(base.clone()));
+
+        // 不存在的目录不会导致报错，平滑回退主目录
+        let missing = base.join("does-not-exist");
+        assert_eq!(
+            resolve_local_cwd(missing.to_str()),
+            dirs::home_dir().filter(|p| p.is_dir())
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
